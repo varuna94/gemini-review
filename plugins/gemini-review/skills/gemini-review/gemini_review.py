@@ -53,7 +53,7 @@ diff 를 저장소 git 폴더에 쓰고, 변경에 맞는 렌즈 목록과 프�
 종료 코드: 0 통과(주 모델의 approve · approve_with_comments) / 1 파싱 실패 · 내부 오류(응답 뒤 포함) /
           2 실행 실패 / 3 민감 경로 / 4 리뷰 안 됨(시간 초과 · 쿼터 · 무응답 · 빈 응답) /
           **5 request_changes** / **6 구조화 실패** / **8 빈 스테이징** /
-          **9 렌즈 리뷰 준비함(리뷰 아님)** / 130 · 143 중단(신호). 이 목록에 없는 코드는 통과가 아니다.
+          **9 렌즈 리뷰 준비함(리뷰 아님)** / 130 · 143 · 129 중단(신호 — 129 는 SIGHUP). 이 목록에 없는 코드는 통과가 아니다.
 
 ⚠ [26.08.25] 5·6 은 **신설**이다. 종전엔 판정과 무관하게 0 이었다 — 실측
   리뷰 236건 중 `request_changes` 가 **141건(68%)** 이고 critical 지적이 111건인데
@@ -245,7 +245,7 @@ def _classify_path(path: str) -> str:
 # ⚠ 배포 판. `plugin.json` · SKILL.md frontmatter 와 같아야 한다(테스트가 본다).
 #   [26.09.14 DX 교차리뷰] 1.2.0 · 1.3.x 설치 캐시가 함께 있으면 무엇이 돌았는지 알 수
 #   없었다 — 배너와 `--version` 에 판과 스크립트 경로를 남긴다.
-__version__ = "1.11.1"
+__version__ = "1.11.2"
 
 _DEFAULT_MODEL = "gemini-3.1-pro-high"
 # [1.8.0] **대체 주 모델.** 사용자 지시(26.10.13 확인): "pro-high 가 agy models 에 없는 동안에는
@@ -720,7 +720,8 @@ class _Interrupted(BaseException):
         self.signum = signum
 
 
-# SIGINT 는 파이썬이 이미 KeyboardInterrupt 로 올려 준다 — 따로 설치하지 않는다.
+# SIGINT 는 파이썬이 이미 KeyboardInterrupt 로 올려 준다 — 이 목록에 넣지 않는다. [1.11.2 24회차] 다만 기본 처리기일 때는
+#   같은 KeyboardInterrupt 를 올리되 첫 신호 표지(`fired`)를 켜는 처리기로 바꾼다(`_install_signal_handlers`).
 _HANDLED_SIGNALS = ("SIGTERM", "SIGHUP")
 
 
@@ -754,19 +755,45 @@ def _install_signal_handlers():
         state["fired"] = True
         raise _Interrupted(signum)
 
+    # ⛔ [1.11.2 24회차 적대적 렌즈 low · 사용자 결정 26.12.06] Ctrl+C 도 첫 신호 표지(`fired`)를 켠다. 파이썬 기본 처리기
+    #   (`default_int_handler`)는 표지를 켜지 않아, 앞선 신호가 모두 Ctrl+C 면 중단 · 예외 갈래(와 23회차 바깥 갈래)의 첫
+    #   `suppress()` 전에 처리된 SIGTERM · SIGHUP 이 `_Interrupted` 로 `main()` 밖까지 빠졌다 — 기록이 남지 않고 게이트가 같은
+    #   내용의 앞선 렌즈 기록으로 커밋을 열었다. 기본 처리기일 때만 바꾼다(물려받은 무시 · 다른 처리기는 그대로 둔다).
+    # ⚠ [25회차 적대적 렌즈 질문 · 사용자 결정 26.12.07 "맞바꿈"] 첫 신호 뒤의 Ctrl+C 는 SIGTERM 처리기(`handler`)처럼 삼킨다 — 24회차
+    #   전에는 두 번째 Ctrl+C 가 기본 처리기로 다시 끊었다. 첫 예외가 예외를 무시하는 문맥(`__del__` · weakref 콜백)에서 처리돼
+    #   사라지면 그 뒤 신호로 끊을 수 없지만(agy 호출의 하드 상한까지), 그 창은 마이크로초 단위다. 연타한 Ctrl+C 가 기록 · 정리
+    #   도중을 다시 끊어 기록 없이 빠지는 쪽(23 · 24회차가 막은 계열)을 막는 것이 우선이다.
+    def int_handler(signum, frame):
+        if state["fired"]:
+            return
+        state["fired"] = True
+        raise KeyboardInterrupt
+
     for name in _HANDLED_SIGNALS:
         sig = getattr(signal, name, None)
         if sig is None:
             continue
         try:
+            # ⛔ [1.11.2 32회차 일반 렌즈 질문 · 사용자 결정 26.12.08] 물려받은 무시(SIG_IGN)는 그대로 둔다 — 아래 SIGINT 와 같은
+            #   규칙이다. 처음엔(1.11.1 부터) 무조건 처리기를 달아 `nohup` 의 SIGHUP 무시를 덮었다 — `nohup` 으로 돌린 리뷰도 터미널을
+            #   닫으면 129 로 끊기고 interrupted 로 남았다. 무시하지 않는 보통 실행(TaskStop 의 SIGTERM 등)은 그대로 잡는다.
+            if signal.getsignal(sig) is signal.SIG_IGN:
+                continue
             saved.append((sig, signal.signal(sig, handler)))
         except (OSError, ValueError, RuntimeError):
             pass
+    try:
+        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+            saved.append((signal.SIGINT, signal.signal(signal.SIGINT, int_handler)))
+    except (OSError, ValueError, RuntimeError):
+        pass
 
     def restore():
         # ⚠ 테스트가 main() 을 같은 프로세스에서 여러 번 부르면 처리기가 쌓이고
         #   테스트 러너의 처리기를 덮는다 — 끝나면 원래대로 되돌린다.
-        for sig, old in saved:
+        # [1.11.2 24회차] 설치한 **역순**으로 되돌린다 — SIGINT 는 두 번 바뀐다(위의 `int_handler` · `suppress` 의 무시). 앞에서부터
+        #   되돌리면 마지막에 `int_handler` 가 남는다.
+        for sig, old in reversed(saved):
             # ⚠ [26.09.14 Gemini 교차리뷰 MEDIUM] 이전 처리기가 파이썬 밖(C 확장 등)에서
             #   설치됐으면 `signal.signal` 이 None 을 돌려준다. None 으로 복원하면
             #   TypeError 라 원래 종료 코드를 잃고 traceback 으로 죽는다 → 건너뛴다.
@@ -782,15 +809,34 @@ def _install_signal_handlers():
         #   KeyboardInterrupt 로 오므로 `fired` 가 켜지지 않는다. Ctrl+C 로 정리하는
         #   도중 SIGTERM 이 오면 `_Interrupted` 가 except 블록 안에서 새로 터져
         #   정리 · 기록이 끊겼다 → 중단 갈래에 들어오면 먼저 이것을 부른다.
+        # ⛔ [1.11.2 1회차 적대적 렌즈 low] SIGINT 도 무시한다. 응답 뒤 첫 Ctrl+C 로 `response_lost` 를 쓰는 도중 두 번째
+        #   Ctrl+C 가 오면 KeyboardInterrupt 가 처리기를 빠져나가 기록이 남지 않았고, 게이트가 같은 내용의 앞선 렌즈 기록으로
+        #   커밋을 열었다. 원래 처리기는 `restore` 가 되돌린다(`saved` 에 넣는다).
+        # ⛔ [1.11.2 24회차 상태 렌즈 low · 사용자 결정 26.12.06] 표지(`sigint_saved`)는 무시를 **건 뒤에** 켠다. `signal.signal` 은
+        #   처리기를 바꾸기 전에 대기 중인 신호부터 처리한다 — 그 자리에서 KeyboardInterrupt 가 나면 처리기는 그대로인데 표지만
+        #   켜져, 23회차 바깥 갈래가 `suppress()` 를 다시 불러도 무시를 걸지 못했다.
         state["fired"] = True
+        if not state.get("sigint_saved"):
+            try:
+                saved.append((signal.SIGINT, signal.signal(signal.SIGINT, signal.SIG_IGN)))
+            except (OSError, ValueError, RuntimeError):
+                pass
+            state["sigint_saved"] = True
 
     return restore, suppress
 
 
-def _record_interrupt(out: Optional[str], signum: int, model: Optional[str] = None) -> int:
+def _record_interrupt(ctx: dict, signum: int) -> int:
     """중단을 화면과 `--out` 에 남기고 종료 코드(128+신호 번호)를 돌려준다.
 
-    `model` 은 인자 해석을 마쳤을 때만 안다 — 알면 다른 최종 결과처럼 최상위 · `_meta` 에 남긴다.
+    `ctx["model"]` 은 인자 해석을 마쳤을 때만 안다 — 알면 다른 최종 결과처럼 최상위 · `_meta` 에 남긴다.
+    ⛔ [1.11.2 — 1.11.1 TODOS] Gemini 가 **응답한 뒤** 결과를 쓰기 전에 중단되면 `response_lost` 로 남긴다(`_record_failure`).
+      1.11.1 은 같은 자리의 **예외**만 그렇게 남겨, 중단 신호는 `interrupted`(비수행)로 남았고 게이트가 같은 내용의 앞선 렌즈
+      기록으로 커밋을 열었다 — 지적일 수 있는 응답이 사라진다. 응답을 기다리는 동안의 중단은 그대로 `interrupted` 다.
+      종료 코드는 신호 관례(130 · 143, SIGHUP 이면 129)를 지킨다 — 게이트 · 렌즈 준비는 mode 로 판단한다.
+    ⛔ [1.11.2 2회차 상태 렌즈 low] 결과를 **남긴 뒤**(보존 기한 정리 · "결과 저장:" 줄)의 중단은 그 결과를 덮지 않는다 —
+      처음엔 비수행 갈래로 가서 `--out` 의 판정을 `interrupted` 로 덮고 "리뷰가 수행되지 않았다" 를 찍었다(결과 폴더 사본은
+      판정 그대로라 같은 실행의 두 기록과 화면이 서로 다른 말을 했다).
     """
     try:
         # ⚠ `signal.Signals` 는 Python 3.5+ 다(공식 문서 "Added in version 3.5").
@@ -799,15 +845,29 @@ def _record_interrupt(out: Optional[str], signum: int, model: Optional[str] = No
     except ValueError:
         name = "signal %d" % signum
     rc = 128 + int(signum)
-    _safe_print("")
-    _safe_print("⛔ 중단됐다(%s) — 리뷰가 수행되지 않았다. 임시 파일은 정리한다." % name)
-    _safe_print("   이 결과를 '지적 없음'으로 읽지 말 것.")
+    where = ctx.get("recorded")
+    if where:
+        _say_after_recorded(where, None, name, ctx.get("copy_failed"), ctx.get("recorded_mode"))
+        return rc
+    if ctx.get("response") is not None:
+        return _record_failure(ctx, None, rc, signame=name)
+    out, model = ctx["out"], ctx["model"]
+    # ⛔ [1.11.2 11회차 상태 렌즈 low] `--out` 을 **먼저** 쓰고 화면 출력은 그 뒤에 한다 — 출력 실패는 종료 코드를 바꾸지 않는다.
+    #   처음엔 출력이 먼저였다. 터미널을 닫아 온 SIGHUP 처럼 stdout 이 죽은 중단이면 첫 출력이 OSError(EIO · 닫힌 파이프)로 터져
+    #   (`_safe_print` 는 UnicodeEncodeError 만 잡는다) `--out` 이 시작할 때의 `in_progress` 로 남고 종료 코드는 1 이었다.
+    #   1.11.1 2회차에 예외 갈래(`_record_failure`)에서 고친 계열과 같다.
     if out:
         body = {"signal": name,
                 "note": "신호로 중단됐다 — 리뷰가 수행되지 않았다. 통과가 아니다."}
         if model:
             body["model"] = model
         _write_out(out, _result("interrupted", body, rc, signal=name, model=model), quiet=True)
+    try:
+        _safe_print("")
+        _safe_print("⛔ 중단됐다(%s) — 리뷰가 수행되지 않았다. 임시 파일은 정리한다." % name)
+        _safe_print("   이 결과를 '지적 없음'으로 읽지 말 것.")
+    except Exception:          # noqa: BLE001 — 출력 실패가 종료 코드를 바꾸지 않는다
+        pass
     return rc
 
 
@@ -820,91 +880,319 @@ def main(argv=None) -> int:
     # [1.10.2] `run_id` — 같은 실행의 `--out` 파일과 결과 폴더 사본을 `--stats` 가 한 번만 세게 한다.
     # [1.11.1] `response` — Gemini 의 구조화 응답을 받았고 아직 결과로 남기지 못했으면 그 원문(`_main` 이 채우고 `finish` 가 비운다).
     ctx = {"out": None, "tmpdir": None, "model": None, "calls": [], "diff_sha256": None,
-           "run_id": os.urandom(8).hex(), "response": None, "scope": None}
+           "run_id": os.urandom(8).hex(), "response": None, "scope": None,
+           # [1.11.2 2회차 상태 렌즈 low] 결과(판정 · 기록)를 남긴 곳 — `finish` 가 채운다. 그 뒤의 중단 · 예외는 덮지 않는다.
+           # [1.11.2 6회차 배선 · 적대적 렌즈 low] 남긴 결과가 `--out` 뿐이고 결과 폴더 사본은 실패했는가(`_mark_recorded`).
+           # [1.11.2 7회차] 남긴 결과의 mode — 판정 · 기록이 아니면 그 뒤의 안내가 "리뷰가 수행되지 않은 결과" 라고 말한다.
+           "recorded": None, "copy_failed": False, "recorded_mode": None,
+           # [1.11.2 15회차 배선 렌즈 low] 응답했지만 아직 `calls` 에 기록하지 않은 호출 — (단계, 모델, 호출 결과, 그때의 기록 개수).
+           "held_call": None}
     try:
-        return _main(argv, ctx)
-    except (_Interrupted, KeyboardInterrupt) as exc:
-        suppress()
-        # 정리는 **지금** 한다 — 처리기를 되돌린 뒤 atexit 까지 기다리면 그 사이의
-        #   두 번째 신호가 정리를 끊는다(atexit 등록은 남겨 두어도 두 번 지워 무해).
-        if ctx["tmpdir"]:
-            shutil.rmtree(ctx["tmpdir"], True)
-        return _record_interrupt(ctx["out"],
-                                 getattr(exc, "signum", signal.SIGINT), ctx["model"])
-    except Exception as exc:
-        # ⛔ [26.09.14 Eng 교차리뷰 → 1.4.0] 예기치 못한 예외는 traceback · exit 1 로 끝났고,
-        #   `--out` 은 `in_progress` 로 남았다. exit 1 은 "파싱 실패" 와 겹쳐 원인을 가린다 →
-        #   `internal_error` 로 **기록**하고 원 예외는 그대로 보여 준다.
-        if ctx["tmpdir"]:
-            shutil.rmtree(ctx["tmpdir"], True)
-        # ⛔ [1.11.1 — 1.11.0 4회차 보안 · 상태 렌즈 질문, 실측 확인] Gemini 가 **응답한 뒤** 결과를 쓰기 전에 터지면(지적
-        #   필드의 타입이 어긋난 응답에서 `_render` 의 TypeError · 짝 없는 서로게이트를 utf-8 로 못 쓰는 UnicodeEncodeError)
-        #   `internal_error` 로 남았다. 게이트는 그것을 비수행으로 쳐서 같은 내용의 앞선 렌즈 기록으로 커밋을 열었다 —
-        #   지적일 수 있는 응답이 사라진다. 응답을 받은 뒤의 예외는 판정 쪽 mode 로 남긴다(통과가 아니다 · 렌즈로 덮지 못한다).
-        lost = ctx.get("response")
-        mode = "response_lost" if lost is not None else "internal_error"
-        # `--out` 이 없으면 다른 종료 경로처럼 기본 결과 폴더에 남긴다. 기록 자체가 또 실패해도
-        #   원 예외의 종료 코드를 지킨다.
-        # ⛔ [1.11.1 2회차 보안 · 적대적 렌즈 low] **기록을 먼저 쓰고, 화면 출력은 그 뒤에 한다**(`_say_internal_error`).
-        #   원래 예외가 출력 자체(`| head` 로 닫힌 파이프의 BrokenPipeError)면 처리기의 첫 출력에서 같은 예외가 다시 나
-        #   처리기를 빠져나갔다 — 처음엔 traceback · 안내를 먼저 찍어 아무 기록도 남지 않았다.
-        written = None
-        copied = False
         try:
-            body = {"error": "%s: %s" % (exc.__class__.__name__, str(exc)[:300]),
-                    "note": "스크립트 내부 오류로 끝났다 — 리뷰가 수행되지 않았다. 통과가 아니다."}
-            if lost is not None:
-                body["note"] = ("Gemini 가 응답했지만 결과를 처리하다 내부 오류로 끝났다 — 판정을 남기지 못했다. 통과가 "
-                                "아니다. 응답 앞부분(response_excerpt)을 사람이 읽어야 한다.")
-                try:
-                    excerpt = _response_text(str(lost))
-                except Exception:            # noqa: BLE001 — 발췌가 실패해도 기록은 남긴다(1.11.1 1회차 보안 렌즈 질문)
-                    # 깊게 중첩된 텍스트 원문(`[[[[…`)은 json.loads 가 RecursionError 를 낸다 — 원문 앞부분을 그대로 싣는다.
-                    excerpt = str(lost)
-                body["response_excerpt"] = excerpt[:_RESPONSE_EXCERPT_CHARS]
-            if ctx["model"]:
-                body["model"] = ctx["model"]
-            payload = _result(mode, body, EXIT_PARSE_FAILED, model=ctx["model"],
-                              calls=ctx["calls"] or None, diff_sha256=ctx["diff_sha256"],
-                              # ⛔ [1.11.1] 범위(`scope.repo`)가 없으면 게이트 · 응답 이력이 이 결과를 어느 저장소의 것으로도
-                              #   보지 않는다 — `response_lost` 가 처음엔 그래서 보이지 않았다(새 검사가 잡았다).
-                              scope=ctx.get("scope"), run_id=ctx.get("run_id"))
-            written = _write_out(ctx["out"], payload, quiet=True)
-            if written and ctx["out"]:
-                # [1.10.1 대체 리뷰 배선 렌즈 low] `finish` 와 같은 계약 — `--out` 이어도 결과 폴더에 사본을 남긴다.
-                #   [2회차 적대적 렌즈 low] 남기지 못하면 `finish` 처럼 알린다.
-                if not _copy_to_result_dir(payload):
-                    _safe_print(_COPY_FAILED_NOTE)
-                else:
-                    copied = True
-        except Exception:
-            pass
-        # [1.11.1 3회차 상태 · 배선 · 적대적 · 일반 렌즈 low] 게이트가 보는 결과 폴더에 실제로 남았는지 — 남기지 못했으면 "남겼다 ·
-        #   덮을 수 없다" 고 말하지 않는다(그때는 게이트가 이 응답을 보지 못해 앞선 렌즈 기록으로 커밋이 열린다).
-        recorded = written is not None and (copied or not ctx["out"])
-        _say_internal_error(exc, lost, None if ctx["out"] else written, recorded)
-        return EXIT_PARSE_FAILED
+            return _main(argv, ctx)
+        except (_Interrupted, KeyboardInterrupt) as exc:
+            suppress()
+            # 정리는 **지금** 한다 — 처리기를 되돌린 뒤 atexit 까지 기다리면 그 사이의
+            #   두 번째 신호가 정리를 끊는다(atexit 등록은 남겨 두어도 두 번 지워 무해).
+            if ctx["tmpdir"]:
+                shutil.rmtree(ctx["tmpdir"], True)
+            return _record_interrupt(ctx, getattr(exc, "signum", signal.SIGINT))
+        except Exception as exc:
+            # ⛔ [26.09.14 Eng 교차리뷰 → 1.4.0] 예기치 못한 예외는 traceback · exit 1 로 끝났고,
+            #   `--out` 은 `in_progress` 로 남았다. exit 1 은 "파싱 실패" 와 겹쳐 원인을 가린다 →
+            #   `internal_error` 로 **기록**하고 원 예외는 그대로 보여 준다.
+            # [1.11.2 1회차 적대적 렌즈 low] 기록하는 동안 오는 신호(Ctrl+C · SIGTERM)가 `response_lost` 기록을 끊지 않게 한다.
+            suppress()
+            if ctx["tmpdir"]:
+                shutil.rmtree(ctx["tmpdir"], True)
+            # [1.11.2 2회차 상태 렌즈 low] 결과를 남긴 뒤의 예외(닫힌 파이프 등)는 그 결과를 `internal_error` 로 덮지 않는다.
+            if ctx.get("recorded"):
+                _say_after_recorded(ctx["recorded"], exc, None, ctx.get("copy_failed"), ctx.get("recorded_mode"))
+                return EXIT_PARSE_FAILED
+            return _record_failure(ctx, exc, EXIT_PARSE_FAILED)
+    # ⛔ [1.11.2 23회차 적대적 렌즈 low · 사용자 결정 26.12.05] 위 두 갈래에 들어간 **직후**(첫 `suppress()` 가 신호를 막기 전)에
+    #   처리된 신호. C 호출(출력 쓰기 등) 도중 도착한 SIGTERM · SIGHUP · Ctrl+C 는 그 호출이 예외로 끝난 뒤 다음 검사점에서야
+    #   처리되는데, 그 검사점이 갈래의 첫 명령일 수 있다(3.9 · 3.10 은 갈래 안의 거의 모든 명령) — 처음엔 그 `_Interrupted` 가
+    #   갈래 밖으로 빠져 `response_lost` 도 `interrupted` 도 남지 않았고, 게이트가 같은 내용의 앞선 렌즈 기록으로 커밋을 열었다.
+    #   그 신호의 중단으로 기록한다(응답이 있으면 `response_lost`). 첫 신호가 처리기의 `fired` 를 켜 그 뒤의 SIGTERM · SIGHUP ·
+    #   Ctrl+C 는 다시 끊지 않는다([24회차] Ctrl+C 도 표지를 켠다 — 처음엔 기본 처리기라 켜지 않아, 앞선 신호가 모두 Ctrl+C 면 이
+    #   갈래의 첫 명령에서 SIGTERM 이 빠져나갔다). 기본 처리기가 아닌 SIGINT(다른 처리기 · 물려받은 무시)는 그대로 둔다.
+    except (_Interrupted, KeyboardInterrupt) as late:
+        suppress()
+        if ctx["tmpdir"]:
+            shutil.rmtree(ctx["tmpdir"], True)
+        return _record_interrupt(ctx, getattr(late, "signum", signal.SIGINT))
     finally:
         restore()
 
 
-def _say_internal_error(exc: BaseException, lost, saved: Optional[str], recorded: bool) -> None:
-    """내부 오류의 화면 안내 — `main` 이 기록을 쓴 **뒤에** 부른다(1.11.1). 출력이 실패해도 기록 · 종료 코드는 그대로다.
+def _hold_response(ctx: dict, run, model: str) -> None:
+    """agy 가 성공(rc 0)으로 끝나 출력을 돌려줬으면 **분류하기 전에** 응답 표시를 켠다(1.11.2 13회차).
+
+    ⛔ [1.11.2 13회차 적대적 렌즈 질문 · 사용자 결정 26.12.01] 처음엔 `_classify_run` 이 응답을 `ok` 로 확정한 뒤에 켰다. 그
+      사이(래퍼 JSON 을 두 번 푸는 동안)에 든 SIGTERM · Ctrl+C 는 응답 표시가 꺼진 상태라 `interrupted`(비수행)로 남았고, 게이트가
+      같은 내용의 앞선 렌즈 기록으로 커밋을 열었다 — 1.11.2 가 결함으로 고친 "두 대입 사이" 와 같은 폭의 틈이다. 이제 그 틈의
+      중단은 `response_lost` 로 남아 게이트가 막는다. 분류가 `ok` 가 아니면 부른 쪽이 곧바로 끈다 — 그 짧은 틈에 든 중단만
+      리뷰가 아닌 출력(쿼터 안내 등)을 `response_lost` 로 남긴다(막는 쪽으로 틀린다).
+    ⛔ [1.11.2 15회차 배선 렌즈 low · 사용자 결정 26.12.02] 응답한 호출을 **보류 호출**(`held_call`)로도 남긴다 — 응답 표시보다 먼저.
+      호출 기록(`calls.append`)은 분류 뒤에 붙어, 그 사이의 중단 · 예외로 남는 `response_lost` 의 `_meta.calls` 에 응답한 호출이
+      빠졌다(`--stats` 가 그 토큰을 불완전 표시도 없이 빠뜨렸다). `_record_failure` 가 아직 기록되지 않은 보류 호출을 보충한다 —
+      네 번째 값(그때의 호출 기록 개수)으로 이미 기록됐는지 가린다.
+    ⚠ [1.11.2 15회차 적대적 렌즈 low · 사용자 결정 26.12.02 "남은 위험으로 문서화"] agy 가 끝난 뒤 이 함수에 닿기 전의 아주 짧은
+      틈(`subprocess.run` 의 마무리 · 출력 디코드 · `_AgyRun` 반환)에 든 중단은 여전히 `interrupted` 로 남는다. 순서를 당겨서는
+      닫히지 않는 틈이라(`subprocess.run` 안쪽이다) 받아들인다 — README · SKILL.md · `--help` 의 130 · 143 · 129 행에 적었다.
+    ⚠ [1.11.2 30회차 적대적 렌즈 질문 · 사용자 결정 26.12.08 "의도"] 같은 까닭으로 분류 자체가 예외로 끝나도(깊게 중첩된 래퍼 JSON
+      의 RecursionError 등 — `_wrapper_status` 는 ValueError 만 잡는다) `response_lost` 로 남아 같은 내용의 렌즈 준비 · 기록이 거부된다.
+      1.11.1 은 `internal_error`(렌즈 기록 허용)였다. 응답을 받았지만 읽지 못한 것이라 막는 쪽으로 틀린다 — Gemini 리뷰를 다시
+      돌리거나 내용을 바꾼다.
+    """
+    held = run.rc == 0 and bool((run.stdout or "").strip())
+    ctx["held_call"] = ("structured", model, run, len(ctx["calls"])) if held else None
+    ctx["response"] = run.stdout if held else None
+
+
+def _hold_text_response(ctx: dict, model: str, text, run=None) -> None:
+    """텍스트 재시도의 원문 알림(`_retry_as_text` 의 `on_response`) — 구조화 호출의 `_hold_response` 와 같은 계약이다.
+
+    `text` 가 None 이면 알림을 거둔다(분류가 `ok` 가 아니다). `run` 이 있으면 그 호출을 보류 호출로 먼저 남긴다
+    (1.11.2 15회차 배선 렌즈 low — 텍스트 호출 기록은 `_recover_empty_response` 가 `_retry_as_text` 가 끝난 뒤에야 붙인다).
+    """
+    if text is None:
+        ctx["response"] = None
+        return
+    if run is not None:
+        ctx["held_call"] = ("text", model, run, len(ctx["calls"]))
+    ctx["response"] = str(text)
+
+
+def _mark_recorded(ctx: dict, where: str, copy_failed=False, mode: Optional[str] = None) -> None:
+    """결과(판정 · 기록)를 남겼다고 표시한다 — `recorded` 를 **먼저** 켜고, 그다음에 응답 표시를 끈다(1.11.2).
+
+    `copy_failed` 는 `--out` 에만 남기고 결과 폴더 사본은 실패했다는 뜻이다. `recorded` 보다 **먼저** 담는다 — 결과 표시가 켜진
+    순간부터 중단 · 예외 갈래가 그 사실을 함께 알린다(`_say_after_recorded`). [25회차] `--out` 없이 게이트가 읽지 않는 임시 ·
+    공유 폴더에 남겼으면 참 대신 `"unseen"` 을 담는다 — 안내 줄(`_UNSEEN_NOTE`)이 사본 실패 줄(`--stats` 도 보지 못한다)과 다르다.
+    ⛔ [1.11.2 6회차 배선 · 적대적 렌즈 low] 처음엔 사본 실패 안내를 `finish` 의 한 줄로만 찍었다. 결과 표시 뒤 그 줄을 찍기 전 ·
+      찍는 도중에 신호가 오면 화면에 `결과를 이미 남겼다` 만 남아, SKILL.md 대로 읽으면 게이트가 그 판정을 보는 것으로 읽혔다
+      (실제로는 결과 폴더에 없어 같은 내용의 렌즈 기록으로 커밋이 열린다).
+
+    ⛔ [1.11.2 3회차 상태 렌즈 low] 중단 갈래(`_record_interrupt`)와 예외 갈래는 `recorded` 를 먼저 보고, 없으면 응답 표시를
+      본다. 처음엔 응답 표시를 먼저 꺼서, 두 대입 사이에 온 신호가 둘 다 꺼진 상태를 보고 비수행(`interrupted`) 갈래로 갔다 —
+      방금 쓴 `--out` 의 판정을 `interrupted` 로 덮고 "리뷰가 수행되지 않았다" 를 찍었다(결과 폴더 사본은 판정 그대로).
+      이 순서면 어느 순간에 신호가 와도 둘 중 하나가 켜져 있다.
+    ⚠ [1.11.2 10회차 적대적 렌즈 low] 응답 표시가 처음부터 꺼진 결과(시간 초과 · 쿼터 등)는 `finish` 가 `--out` 을 쓴 직후에도
+      한 번 부른다(사본 뒤에 다시 불러 `copy_failed` 를 채운다). 사본 뒤에만 부르면 사본을 쓰는 동안 둘 다 꺼져 있었다.
+    `mode` 는 남긴 결과의 mode 다 — 판정 · 기록(`_JUDGED_RESULT_MODES`)이 아니면 그 뒤의 안내가 리뷰가 수행되지 않은 결과라고
+      말한다(7회차 일반 · 적대적 렌즈 low). 없으면 판정으로 본다.
+    """
+    ctx["recorded_mode"] = mode
+    ctx["copy_failed"] = "unseen" if copy_failed == "unseen" else bool(copy_failed)
+    ctx["recorded"] = where
+    ctx["response"] = None
+
+
+def _say_gate_without_copy(mode: Optional[str]) -> None:
+    """`--out` 을 준 Gemini 응답의 사본을 결과 폴더에 남기지 못했을 때, 게이트가 무엇으로 판단하는지 알린다(1.11.2 27회차).
+
+    ⛔ [27회차 적대적 렌즈 low · 사용자 결정 26.12.07] 처음엔 `--out` 없는 쓰기 실패만 이 안내를 찍었다. `--out` 을 준 판정은 사본이
+      실패해도(`--out` 쓰기까지 실패했든 아니든) 사본 실패 줄만 남았는데, 게이트는 그 응답을 보지 못해 같은 내용의 앞선 렌즈 기록으로
+      커밋을 연다. 믿을 수 없는 결과 폴더면 게이트가 그 이유로 막으므로 원인(`_distrusted_dir_hint`)을 알린다. 응답이 아닌 결과(시간
+      초과 · 쿼터 · 점검 등)는 가리는 판정이 없어 찍지 않는다. `finish` 와 결과 표시 뒤 중단 · 예외(`_say_copy_failed`)가 부른다.
+    """
+    if mode not in _GEMINI_RESPONSE_MODES:
+        return
+    hint = _distrusted_dir_hint()
+    _safe_print(_PRIOR_LENS_NOTE if hint is None else "   " + hint)
+
+
+def _say_copy_failed(copy_failed, mode: Optional[str] = None) -> None:
+    """결과 표시 뒤 중단 · 예외 안내의 사본 실패 줄(`_say_after_recorded`). 출력 실패는 부르는 쪽이 삼킨다.
+
+    ⛔ [1.11.2 25회차 배선 렌즈 low · 사용자 결정 26.12.07] `--out` 없이 임시 · 공유 폴더에 남긴 결과(`finish` 의 `unseen`)는
+      (`copy_failed` 가 `"unseen"`) `_UNSEEN_NOTE` 와 원인 안내(`_distrusted_dir_hint`)를 찍는다. 처음엔(22회차) 사본 실패 줄을 그대로 다시 찍어, Windows 공유
+      폴더(shared)에서 '--stats 가 이 결과를 보지 못한다' 고 말했다 — `--stats` 는 공유 폴더를 읽는다(24회차에 exit 2 안내에서는
+      뺐다). 원인(%LOCALAPPDATA%)도 알리지 않았다.
+    [27회차] `--out` 사본 실패 줄 뒤에는 `finish` 와 같은 게이트 안내(`_say_gate_without_copy`)를 찍는다 — 사본 실패 줄을 찍는 도중의
+    중단이면 `finish` 의 안내까지 닿지 못한다.
+    """
+    if copy_failed == "unseen":
+        _safe_print(_UNSEEN_NOTE)
+        hint = _distrusted_dir_hint()
+        if hint is not None:
+            _safe_print("   " + hint)
+    else:
+        _safe_print(_COPY_FAILED_NOTE)
+        _say_gate_without_copy(mode)
+
+
+def _say_after_recorded(where: str, exc: Optional[BaseException], signame: Optional[str],
+                        copy_failed=False, mode: Optional[str] = None) -> None:
+    """결과(판정 · 기록)를 남긴 **뒤의** 중단 · 내부 오류 안내 — 남긴 결과를 덮지도, 새 결과를 더하지도 않는다(1.11.2).
+
+    `where` 는 남긴 곳(`--out` · 결과 파일 경로, 또는 결과 폴더 사본). 출력이 실패해도 종료 코드는 그대로다(원래 예외가
+    닫힌 파이프면 여기서도 같은 예외가 난다).
+    `copy_failed` 면 `결과를 이미 남겼다` 바로 뒤에 사본 실패 안내(`_COPY_FAILED_NOTE`)를 **다시** 찍는다 — `finish` 가 그 줄을
+    찍기 전 · 찍는 도중의 중단에도 두 줄이 함께 남는다(6회차 배선 · 적대적 렌즈 low). 이미 찍었으면 한 번 더 찍힐 뿐이다.
+    `mode` 가 판정 · 기록(`_JUDGED_RESULT_MODES`)이 아니면 `결과를 이미 남겼다` 대신 `리뷰가 수행되지 않은 결과(<mode>)를 이미
+    남겼다` 를 찍는다 — SKILL.md 는 앞의 줄을 "남긴 판정이 유효하다" 로 읽는다(7회차 일반 · 적대적 렌즈 low).
+    """
+    judged = mode is None or mode in _JUDGED_RESULT_MODES
+    # ⛔ [1.11.2 32회차 적대적 렌즈 질문 · 사용자 결정 26.12.08] 판정이 없는 Gemini 응답(텍스트 원문 · 파싱 실패 · 응답 뒤 오류)을
+    #   남긴 뒤면 그 사실을 같은 줄에 싣는다 — 처음엔 `결과를 이미 남겼다` 만 찍어, 출력 끝부분만 받으면 SKILL.md 의 "그 판정을
+    #   그대로 보고한다" 를 판정이 있는 것으로 읽을 수 있었다(게이트는 mode 로 막는다). 원래 종료코드는 `finish` 의 판정이 없는 응답
+    #   줄과 같은 꼴로 싣는다 — 응답 뒤 오류(`response_lost`)는 그 코드가 상황(1 · 신호)마다 달라 mode 만 싣는다.
+    #   [33회차 배선 렌즈 질문 · 사용자 결정 26.12.09] `response_lost` 갈래는 지금 실행 경로에서 닿지 않는다 — 그 mode 는
+    #   `_record_failure` 만 쓰고 `_mark_recorded`(→ `recorded_mode`)는 `finish` 만 부른다. 경로가 바뀌어도 판정처럼 말하지 않게 둔
+    #   방어다(시험은 이 함수를 직접 부른다).
+    note = ""
+    if judged and mode in _GEMINI_RESPONSE_MODES and mode != "reviewed":
+        code = None if mode == "response_lost" else _MODE_EXIT.get(mode)
+        note = ("(판정이 없는 응답이다 — 원래 종료코드 %d 의 뜻대로 읽는다)" % code if code is not None else
+                "(판정이 없는 응답이다 — %s)" % mode)
+    try:
+        if signame is None:
+            traceback.print_exc()
+            _safe_print("⛔ 결과를 남긴 뒤 예기치 못한 오류로 끝났다(%s)." % exc.__class__.__name__)
+            _safe_print("   %s — 덮지 않는다: %s"
+                        % ("결과를 이미 남겼다" + note if judged else "리뷰가 수행되지 않은 결과(%s)를 이미 남겼다" % mode,
+                           where))
+            if copy_failed:
+                _say_copy_failed(copy_failed, mode)
+            _safe_print("   위 traceback 을 그대로 보고할 것(스크립트 결함이다).")
+        else:
+            _safe_print("")
+            _safe_print("⛔ 중단됐다(%s) — %s — 덮지 않는다: %s"
+                        % (signame, "결과를 이미 남겼다" + note if judged else "리뷰가 수행되지 않은 결과(%s)를 이미 남겼다" % mode,
+                           where))
+            if copy_failed:
+                _say_copy_failed(copy_failed, mode)
+    except Exception:          # noqa: BLE001 — 출력 실패가 종료 코드를 바꾸지 않는다
+        pass
+
+
+def _record_failure(ctx: dict, exc: Optional[BaseException], rc: int, signame: Optional[str] = None) -> int:
+    """`finish` 를 거치지 않는 종료(내부 오류 · 응답 뒤 중단)를 기록하고 알린다. 반환: 종료 코드 `rc`.
+
+    `exc` 는 내부 오류의 예외, `signame` 은 응답 뒤 중단의 신호 이름이다(`_record_interrupt` 가 응답 표시가 켜졌을 때만 부른다).
+    ⛔ [1.11.1 — 1.11.0 4회차 보안 · 상태 렌즈 질문, 실측 확인] Gemini 가 **응답한 뒤** 결과를 쓰기 전에 터지면(지적
+      필드의 타입이 어긋난 응답에서 `_render` 의 TypeError · 짝 없는 서로게이트를 utf-8 로 못 쓰는 UnicodeEncodeError)
+      `internal_error` 로 남았다. 게이트는 그것을 비수행으로 쳐서 같은 내용의 앞선 렌즈 기록으로 커밋을 열었다 —
+      지적일 수 있는 응답이 사라진다. 응답을 받은 뒤의 예외는 판정 쪽 mode 로 남긴다(통과가 아니다 · 렌즈로 덮지 못한다).
+      [1.11.2] 같은 자리의 중단 신호도 같다(`_record_interrupt`).
+    `--out` 이 없으면 다른 종료 경로처럼 기본 결과 폴더에 남긴다. 기록 자체가 또 실패해도 원래 종료 코드를 지킨다.
+    ⛔ [1.11.1 2회차 보안 · 적대적 렌즈 low] **기록을 먼저 쓰고, 화면 출력은 그 뒤에 한다**(`_say_internal_error`).
+      원래 예외가 출력 자체(`| head` 로 닫힌 파이프의 BrokenPipeError)면 처리기의 첫 출력에서 같은 예외가 다시 나
+      처리기를 빠져나갔다 — 처음엔 traceback · 안내를 먼저 찍어 아무 기록도 남지 않았다.
+    """
+    lost = ctx.get("response")
+    mode = "response_lost" if lost is not None else "internal_error"
+    written = None
+    copied = False
+    try:
+        if signame is not None:
+            body = {"signal": signame}
+        else:
+            body = {"error": "%s: %s" % (exc.__class__.__name__, str(exc)[:300]),
+                    "note": "스크립트 내부 오류로 끝났다 — 리뷰가 수행되지 않았다. 통과가 아니다."}
+        if lost is not None:
+            body["note"] = ("Gemini 가 응답했지만 결과를 %s — 판정을 남기지 못했다. 통과가 아니다. 응답 "
+                            "앞부분(response_excerpt)을 사람이 읽어야 한다."
+                            % ("쓰기 전에 신호(%s)로 중단됐다" % signame if signame is not None
+                               else "처리하다 내부 오류로 끝났다"))
+            try:
+                excerpt = _response_text(str(lost))
+            except Exception:            # noqa: BLE001 — 발췌가 실패해도 기록은 남긴다(1.11.1 1회차 보안 렌즈 질문)
+                # 깊게 중첩된 텍스트 원문(`[[[[…`)은 json.loads 가 RecursionError 를 낸다 — 원문 앞부분을 그대로 싣는다.
+                excerpt = str(lost)
+            body["response_excerpt"] = excerpt[:_RESPONSE_EXCERPT_CHARS]
+        if ctx["model"]:
+            body["model"] = ctx["model"]
+        meta = {"signal": signame} if signame is not None else {}
+        calls = list(ctx["calls"])
+        held = ctx.get("held_call")
+        # ⛔ [1.11.2 15회차 배선 렌즈 low · 사용자 결정 26.12.02] 응답을 받았지만 호출 기록을 남기기 전(분류 도중 등)에 끝났으면 그
+        #   호출을 보충한다 — 처음엔 빠져 `--stats` 가 그 토큰을 불완전 표시도 없이 빠뜨렸다. 이미 기록됐으면(개수가 늘었다) 다시
+        #   넣지 않는다. 보충이 실패해도 기록은 남긴다.
+        if lost is not None and held is not None and len(calls) <= held[3]:
+            try:
+                calls.append(_call_record(held[0], held[1], held[2], "unclassified", "",
+                                          "응답을 받았지만 호출 기록을 남기기 전에 끝났다(원인을 분류하지 못했다)"))
+            except Exception:    # noqa: BLE001
+                pass
+        payload = _result(mode, body, rc, model=ctx["model"],
+                          calls=calls or None, diff_sha256=ctx["diff_sha256"],
+                          # ⛔ [1.11.1] 범위(`scope.repo`)가 없으면 게이트 · 응답 이력이 이 결과를 어느 저장소의 것으로도
+                          #   보지 않는다 — `response_lost` 가 처음엔 그래서 보이지 않았다(새 검사가 잡았다).
+                          scope=ctx.get("scope"), run_id=ctx.get("run_id"), **meta)
+        # ⛔ [1.11.2 16회차 상태 렌즈 질문 · 사용자 결정 26.12.02] 여기서는 결과 폴더의 보존 기한 정리(`_sweep_old_results`)를 하지
+        #   않는다(`sweep=False`) — 다음 정상 실행이 한다. 이 함수는 `main` 이 신호를 모두 무시하게 한(`suppress`) 뒤에 불려, 처음엔
+        #   결과 폴더 전체를 훑는 정리까지 그 구간 안에서 돌아 끊을 수 없는 시간이 결과 폴더 크기만큼 늘었다(`finish` 는 같은 정리를
+        #   일부러 그 구간 밖으로 뺐다). 기록은 정리 전에 끝나 잃는 것은 없었다.
+        written = _write_out(ctx["out"], payload, quiet=True, sweep=False)
+        if ctx["out"]:
+            # [1.10.1 대체 리뷰 배선 렌즈 low] `finish` 와 같은 계약 — `--out` 이어도 결과 폴더에 사본을 남긴다.
+            #   [1.11.1 2회차 적대적 렌즈 low] 남기지 못하면 `finish` 처럼 알린다.
+            #   ⛔ [1.11.2 — 1.11.1 2회차 적대적 렌즈 질문] `--out` 에 쓰지 못해도 남긴다 — 처음엔 `--out` 이 성공해야 사본을
+            #   남겨, 그 경로만 막히면 응답이 게이트에 보이지 않았다.
+            copied = _copy_to_result_dir(payload, sweep=False)
+            if not copied:
+                _safe_print(_COPY_FAILED_NOTE)
+    except Exception:          # noqa: BLE001 — 기록 실패가 원래 종료 코드를 바꾸지 않는다
+        pass
+    # [1.11.1 3회차 상태 · 배선 · 적대적 · 일반 렌즈 low] 게이트가 보는 결과 폴더에 실제로 남았는지 — 남기지 못했으면 "남겼다 ·
+    #   덮을 수 없다" 고 말하지 않는다(그때는 게이트가 이 응답을 보지 못해 앞선 렌즈 기록으로 커밋이 열린다).
+    # ⛔ [1.11.2 22회차 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 이 없어도 게이트가 읽는 결과 폴더(`_in_gate_dir`)에 남았는지
+    #   본다 — 결과 폴더를 믿을 수 없으면 `_write_out` 이 임시 폴더에 써 성공하는데, 처음엔 그것을 '남겼다 · 덮을 수 없다' 로
+    #   안내했다. 결과 폴더를 고친 뒤 렌즈 기록이 그 응답을 모른 채 커밋을 열 수 있었다(같은 상황에서 `--out` 을 주면 사본이
+    #   거부돼 '커밋하지 말 것' 을 알렸다). 응답 전 내부 오류는 게이트가 쓰지 않는 결과라 쓰기만 본다.
+    # [1.11.2 24회차 배선 렌즈 low · 사용자 결정 26.12.06] 응답 전 내부 오류는 `--out` 에 썼으면 남긴 것이다(게이트가 쓰지 않는
+    #   결과라 결과 폴더 사본이 실패해도) — 처음엔 `--out` 이 있으면 사본 성공만 봐, `--out` 에 쓰고도 '결과도 남기지 못했다' 를 찍었다.
+    #   [24회차 변이] 처음엔 이것을 앞 줄 뒤에 덮어쓰는 줄로 더해, 앞 줄의 `lost is None or` 갈래가 하는 일이 없어졌다(그 갈래를
+    #   지우는 변이가 살았다). 응답 전 · 뒤를 두 갈래로 나눈다 — 동작은 같다.
+    if lost is None:
+        recorded = written is not None or copied
+    else:
+        recorded = copied if ctx["out"] else (written is not None and _in_gate_dir(written))
+    # [1.11.2 1회차 일반 렌즈 low] `--out` 에 쓰지 못하고 사본만 남았으면 그 사실을 알린다 — 처음엔 "결과 파일에 남겼다" 만
+    #   찍혀, `--out` 파일을 열면 시작할 때의 `in_progress` 뿐이었다.
+    out_failed = ctx["out"] if ctx["out"] and written is None else None
+    _say_internal_error(exc, lost, None if ctx["out"] else written, recorded, signame, out_failed)
+    return rc
+
+
+def _say_internal_error(exc: Optional[BaseException], lost, saved: Optional[str], recorded: bool,
+                        signame: Optional[str] = None, out_failed: Optional[str] = None) -> None:
+    """내부 오류 · 응답 뒤 중단의 화면 안내 — 기록을 쓴 **뒤에** 부른다(1.11.1 · 1.11.2). 출력이 실패해도 기록 · 종료 코드는
+    그대로다. `signame` 이 있으면 응답 뒤 중단이다(traceback 이 없다 — 스크립트 결함이 아니다).
 
     ⛔ [1.11.1 2회차 보안 · 적대적 렌즈 low] 원래 예외가 출력 자체(닫힌 파이프)면 여기서도 같은 예외가 난다 — 삼킨다.
       처리기를 빠져나가면 아무 기록도 남지 않고, 게이트가 같은 내용의 앞선 렌즈 기록으로 커밋을 열었다.
     """
     try:
-        traceback.print_exc()
+        if signame is None:
+            traceback.print_exc()
         if lost is not None:
-            _safe_print("⛔ Gemini 가 응답했지만 결과를 처리하다 예기치 못한 오류로 끝났다(%s) — 판정을 남기지 못했다. "
-                        "통과가 아니다." % exc.__class__.__name__)
+            if signame is None:
+                _safe_print("⛔ Gemini 가 응답했지만 결과를 처리하다 예기치 못한 오류로 끝났다(%s) — 판정을 남기지 못했다. "
+                            "통과가 아니다." % exc.__class__.__name__)
+            else:
+                _safe_print("")
+                _safe_print("⛔ 중단됐다(%s) — Gemini 가 응답한 뒤 결과를 쓰기 전이라 판정을 남기지 못했다. 통과가 아니다."
+                            % signame)
             if recorded:
                 _safe_print("   응답 앞부분을 결과 파일(response_excerpt)에 남겼다. 같은 내용은 렌즈 리뷰 기록으로 덮을 수 없다 —")
-                _safe_print("   Gemini 리뷰를 다시 돌리거나 내용을 바꾼다. 위 traceback 을 그대로 보고할 것(스크립트 결함이다).")
+                _safe_print("   Gemini 리뷰를 다시 돌리거나 내용을 바꾼다.")
             else:
-                _safe_print("   ⚠ 그 사실도 결과 폴더에 남기지 못했다 — 게이트 · 렌즈 기록이 이 응답을 보지 못해, 같은 내용의 앞선 렌즈")
-                _safe_print("   기록이 있으면 커밋이 열린다. 커밋하지 말고 결과 폴더 · --out 경로를 확인한 뒤 Gemini 리뷰를 다시 돌린다.")
+                _safe_print("   ⚠ 그 사실도 결과 폴더에 남기지 못했다 — 게이트 · 렌즈 기록이 이 응답을 보지 못한다.")
+                # ⛔ [1.11.2 25회차 일반 · 호환성 렌즈 low · 사용자 결정 26.12.07] 결과 폴더를 믿을 수 없으면(링크 · 남의 소유 · Windows
+                #   공유 폴더) 게이트는 그 이유로 모든 커밋을 막는다 — 그 원인을 알린다(`finish` 의 2 와 같은 도우미). 처음엔 늘 '앞선
+                #   렌즈 기록이 있으면 커밋이 열린다 · 결과 폴더를 확인한다' 만 찍어, 다시 돌려도 같은 이유로 막혔다.
+                blocked = _distrusted_dir_hint()
+                if blocked is None:
+                    _safe_print("   같은 내용의 앞선 렌즈 기록이 있으면 커밋이 열린다. 커밋하지 말고 결과 폴더 · --out 경로를 확인한 뒤 "
+                                "Gemini 리뷰를 다시 돌린다.")
+                else:
+                    _safe_print("   커밋하지 말 것. " + blocked)
+            if signame is None:
                 _safe_print("   위 traceback 을 그대로 보고할 것(스크립트 결함이다).")
         else:
             _safe_print("⛔ 예기치 못한 오류로 끝났다(%s) — 리뷰가 수행되지 않았다. 통과가 아니다."
@@ -912,6 +1200,8 @@ def _say_internal_error(exc: BaseException, lost, saved: Optional[str], recorded
             _safe_print("   위 traceback 을 그대로 보고할 것(스크립트 결함이다).")
             if not recorded:
                 _safe_print("   ⚠ 결과도 남기지 못했다 — 결과 폴더 · --out 경로를 확인한다.")
+        if out_failed and recorded:
+            _safe_print("   ⚠ --out(%s)에는 쓰지 못했다 — 위 기록은 결과 폴더의 사본이다. --out 경로를 확인한다." % out_failed)
         if saved:
             _safe_print("")
             _safe_print("결과 저장: %s" % saved)
@@ -1012,7 +1302,8 @@ def _main(argv, ctx: dict) -> int:
     ctx["calls"] = calls                  # 같은 객체 — internal_error 도 호출 기록을 잃지 않는다
 
     def finish(mode: str, body: dict, rc: Optional[int] = None, **meta) -> int:
-        """최종 결과를 `--out` 에 남긴다. **명시한 `--out` 에 못 쓰면 exit 2.**
+        """최종 결과를 `--out` 에 남긴다. **명시한 `--out` 에 못 쓰면 exit 2.** `--out` 이 없으면 결과 폴더에 남기고, 판정 · 렌즈
+        기록을 거기 못 써도 exit 2 다(1.11.2 20회차).
 
         종료 코드는 `rc` 를 주지 않으면 mode 표(`_MODE_EXIT`)에서 정한다 — 갈래마다 숫자를
         따로 적으면 표와 어긋난다.
@@ -1046,19 +1337,98 @@ def _main(argv, ctx: dict) -> int:
         payload = _result(mode, body, rc, **meta)
         # [1.11.1 3회차 상태 · 적대적 · 테스트 렌즈] "결과 저장:" 은 응답 표시를 끈 **뒤에** 찍는다(아래). 쓴 뒤 그 줄에서 닫힌
         #   파이프가 터지면, 이미 남긴 판정(approve 포함) 뒤에 `response_lost` 가 하나 더 쌓여 게이트가 막혔다.
-        written = _write_out(args.out, payload, announce=False)
+        # ⛔ [1.11.2 1회차 상태 렌즈 low] 보존 기한 정리(`_sweep_old_results`)는 응답 표시를 끈 **뒤에** 한다(아래). 처음엔 두 쓰기
+        #   함수가 반환하기 전에 정리해, 결과 폴더를 훑는 동안 든 신호가 이미 남긴 판정 뒤에 `response_lost` 를 하나 더 쌓았다.
+        written = _write_out(args.out, payload, announce=False, sweep=False)
+        # ⛔ [1.11.2 10회차 적대적 렌즈 low] 지킬 응답이 없는 결과(시간 초과 · 쿼터 · 민감 경로 · 변경 없음 · 렌즈 기록 등 —
+        #   응답 표시가 처음부터 꺼져 있다)는 `--out` 을 쓴 **직후**, 사본보다 먼저 남겼다고 표시한다. 처음엔 응답이 있는 결과와
+        #   같이 사본 뒤에 표시해, 사본을 쓰는 동안의 중단 · 예외가 두 표시가 모두 꺼진 상태를 보고 방금 쓴 `--out` 을
+        #   `interrupted` · `internal_error` 로 덮었다. 이 결과들은 사본이 빠져도 앞선 판정을 가리지 않는다(게이트 쪽 손실이 없다).
+        #   응답이 있는 결과는 아래 맞바꿈 그대로다 — 사본보다 먼저 표시하면 게이트가 `--out` 의 지적을 보지 못한다.
+        if written is not None and ctx.get("response") is None:
+            _mark_recorded(ctx, written, mode=mode)
+        # ⛔ [1.11.2 21회차 일반 · 배선 · 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 없이 쓴 결과가 게이트가 읽는 결과 폴더
+        #   (`_in_gate_dir`)에 없으면 — 믿을 수 없는 결과 폴더라 임시 폴더에, Windows 공유 폴더에 썼다 — 게이트가 보지 못한다(아래 2).
+        # [22회차 일반 · 상태 · 적대적 렌즈 질문 · 사용자 결정 26.12.04] 아래 결과 표시에 사본 실패 표지로 담는다 — 그 뒤의 중단 ·
+        #   예외가 `결과를 이미 남겼다` 만 찍으면 SKILL.md 대로 '남긴 판정이 유효하다(게이트가 본다)' 로 읽혔다.
+        # ⚠ [23회차 배선 렌즈 low · 사용자 결정 26.12.05 "순서 유지"] 응답 없는 결과의 첫 표시(위)는 이 계산보다 먼저다 — 그 사이
+        #   (`_in_gate_dir` 의 시스템 호출 몇 번)의 중단에는 사본 실패 줄이 빠진다. 닿는 것은 믿을 수 없는 폴더의 판정 아닌 결과(시간
+        #   초과 등 — 리뷰 안 됨으로 읽히고 게이트는 그 폴더를 믿지 않는다)뿐이다. 계산을 앞으로 당기면 정상 폴더의 렌즈 기록에서도
+        #   쓴 뒤 표시하기 전의 틈이 그만큼 늘어 그쪽을 지켰다.
+        unseen = written is not None and not args.out and not _in_gate_dir(written)
         # ⛔ [1.10.1] `--out` 결과도 결과 폴더에 사본을 남긴다. 게이트 · 대체 리뷰 판단(응답 이력) · `--stats` 는
         #   결과 폴더만 본다 — 1.10.0 까지는 `--out` 으로 받은 Gemini 지적(exit 5)이 이력에 없어, 그 뒤 쿼터면
         #   대체 리뷰가 그 지적을 덮을 수 있었다(1.10.0 3회차 적대적 렌즈 low).
-        if args.out and written is not None and not _copy_to_result_dir(payload):
+        #   ⛔ [1.11.2 — 1.11.1 2회차 적대적 렌즈 질문] `--out` 에 쓰지 못해도 사본은 남긴다(종료 코드는 그대로 2). 처음엔
+        #   `--out` 이 성공해야 남겨, 실행 도중 그 경로만 막히면 Gemini 응답이 게이트에 보이지 않아 같은 내용의 앞선 렌즈
+        #   기록으로 커밋이 열렸다(1.10.1 부터).
+        copied = bool(args.out) and _copy_to_result_dir(payload, sweep=False)
+        if written is not None or copied:
+            # [1.11.1] 응답이 결과로 남았다 — 뒤의 예외는 `response_lost` 가 아니다.
+            # [1.11.2 2회차 상태 렌즈 low] 이 뒤의 중단 · 예외는 남긴 결과를 덮지 않는다(`_say_after_recorded`).
+            # ⚠ 여기까지(두 쓰기 함수가 도는 동안)의 중단은 `response_lost` 로 남는다 — 안전 쪽이다(게이트가 막는다).
+            #   사본보다 먼저 결과를 남겼다고 표시하면, 사본을 쓰기 전의 중단이 사본을 빠뜨려 게이트가 `--out` 의 지적을 보지
+            #   못한다.
+            #   ⚠ [1.11.2 6회차 적대적 렌즈 질문 · 사용자 결정 26.11.26 "맞바꿈 유지"] 그 대가로 `--out` 에 판정 전문을 쓴 뒤
+            #   사본을 쓰는 도중의 중단은 그 `--out` 을 `response_lost`(응답 앞부분 발췌)로 덮는다 — 지적 전문은 잃지만 게이트는
+            #   막는다. 몇 밀리초의 틈이라 이미 쓴 `--out` 을 지키며 사본만 마저 쓰는 갈래를 더하지 않았다.
+            # [1.11.2 7회차 적대적 렌즈 질문] 사본만 남았으면 그 종료 코드도 담는다 — 중단 안내가 가리키는 결과를 화면에서 가른다.
+            _mark_recorded(ctx, written if written is not None else "결과 폴더의 사본(--out 에는 쓰지 못했다 · 종료코드 %d)" % rc,
+                           copy_failed="unseen" if unseen else (bool(args.out) and not copied), mode=mode)
+        # ⛔ [1.11.2 5회차 상태 렌즈 low] 사본 실패 안내는 결과를 남겼다고 표시한 **뒤에** 찍는다. 처음엔 두 쓰기 함수 사이(표시 전)에
+        #   찍어, `--out` 에 판정을 쓴 뒤 그 줄에서 온 신호 · 닫힌 파이프가 그 판정을 `response_lost`(앞부분 발췌)로 덮었다 — 사본도
+        #   실패한 경우라 지적 전문이 어디에도 남지 않았다(1.11.1 부터).
+        #   그 뒤(이 줄 · 보존 기한 정리 · "결과 저장:" 줄)의 중단 · 예외는 `_say_after_recorded` 가 `결과를 이미 남겼다` 바로 뒤에
+        #   이 줄을 다시 찍는다(`copy_failed` — 6회차 배선 · 적대적 렌즈 low). 처음엔 정리보다 앞에 찍는 순서로만 지켜, 이 줄을
+        #   찍기 전 · 찍는 도중의 중단에는 `결과를 이미 남겼다` 만 남았다.
+        # [1.11.2 27회차 적대적 렌즈 low · 사용자 결정 26.12.07] Gemini 응답이면 게이트가 무엇으로 판단하는지도 알린다 — `--out` 에
+        #   썼든 못 썼든 게이트는 결과 폴더만 본다(`_say_gate_without_copy`).
+        if args.out and not copied:
             _safe_print(_COPY_FAILED_NOTE)
+            _say_gate_without_copy(mode)
+        if written is not None or copied:
+            _sweep_old_results()             # [1.10.2] 결과 폴더 보존 기한 — 응답 표시를 끈 뒤(1.11.2)
         if written is not None:
-            # [1.11.1] 응답이 결과로 남았다(사본까지) — 뒤의 예외는 `response_lost` 가 아니다.
-            ctx["response"] = None
             _safe_print("")
             _safe_print("결과 저장: %s" % written)
-        if written is None and (args.out or mode in _LENS_RECORD_MODES):
-            _safe_print("⛔ 결과를 쓰지 못했다 — 종료코드 %d 대신 2 로 끝낸다." % rc)
+        # ⛔ [1.11.2 20회차 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 없이 받은 판정(Gemini 응답)도 결과 폴더에 쓰지 못하면 2 다.
+        #   처음엔 `--out` · 렌즈 기록만 2 로 바꿔, 승인을 결과 폴더에 남기지 못해도 0 으로 끝났다(게이트는 그 판정을 보지 못한다 —
+        #   같은 내용의 앞선 렌즈 기록이 있으면 그것으로 커밋을 연다). 같은 디스크로 보내던 출력까지 죽으면(디스크 가득)
+        #   `_detach_dead_output` 가 안내 줄을 버려 exit 0 만 남았다 — 1.11.1 은 종료 때의 비우기 실패로 우연히 120 이었다. 판정이 없는
+        #   결과(시간 초과 · 쿼터 등)는 원래 코드가 이미 통과가 아니다.
+        # ⛔ [1.11.2 21회차 일반 · 배선 · 적대적 렌즈 low · 사용자 결정 26.12.04] 결과 폴더를 믿을 수 없어(링크 · 남의 소유 · 만들 수
+        #   없음) 임시 폴더에, 또는 Windows 공유 폴더에 쓴 결과도 게이트가 보지 못한다(`unseen` — 위) — 쓰기는 성공해도 같은 2 다.
+        #   처음엔 쓰기 오류만 2 로 바꿔, 그 경우 승인이 0 으로 끝났다(게이트는 결과 폴더를 믿을 수 없다며 막는다).
+        if (written is None or unseen) and (args.out or mode in _JUDGED_RESULT_MODES):
+            if unseen:
+                _safe_print("⛔ 결과를 게이트가 읽는 결과 폴더에 남기지 못했다(임시 · 공유 폴더에 남겼다) — 종료코드 %d 대신 2 로 "
+                            "끝낸다." % rc)
+            else:
+                _safe_print("⛔ 결과를 쓰지 못했다 — 종료코드 %d 대신 2 로 끝낸다." % rc)
+            if not args.out and mode in _GEMINI_RESPONSE_MODES:
+                # [21회차 일반 렌즈 low] 판정이 없는 응답(파싱 실패 · 텍스트 원문)은 판정이라 부르지 않는다.
+                what = ("이 판정" if mode == "reviewed" else
+                        "이 응답(판정이 없는 응답이다 — 원래 종료코드 %d 의 뜻대로 읽는다)" % rc)
+                # [24회차 호환성 렌즈 low] '--stats 가 보지 못한다' 는 빼었다 — Windows 공유 폴더(shared)의 결과는 --stats 가 읽는다.
+                _safe_print("   결과 폴더에 %s을 남기지 못했다 — Gemini 는 응답했지만 게이트 · 렌즈 리뷰 판단이 보지 못한다." % what)
+                # [21회차 상태 렌즈 low] 게이트는 같은 내용의 가장 최근 판정 · 기록을 본다 — 이 응답을 남기지 못하면 앞선 렌즈 기록이
+                #   최신으로 남아 커밋을 연다(`_record_failure` 와 같은 경고). 믿을 수 없는 결과 폴더면 게이트는 그 이유로 막는다.
+                # [24 · 25회차] 어느 쪽인지는 쓰기 성공 여부가 아니라 결과 폴더의 신뢰 상태로 가른다(`_distrusted_dir_hint` —
+                #   공유 폴더면 %LOCALAPPDATA%). 처음엔 `written is None` 으로 갈라, 믿을 수 없는 폴더에서 임시 폴더 쓰기까지
+                #   실패하면 '앞선 렌즈 기록으로 연다' 를 찍었다(게이트는 그 폴더를 믿지 않아 막는다).
+                distrust = _distrusted_dir_hint()
+                if distrust is None:
+                    _safe_print(_PRIOR_LENS_NOTE)
+                else:
+                    _safe_print("   " + distrust)
+            if copied:
+                # [1.11.2 7회차 일반 · 적대적 렌즈 low] 판정 · 기록의 사본일 때만 "사본을 남겼다" 를 찍는다 — 종료 코드 표 2 행은 이
+                #   줄을 "리뷰는 된 것이다" 로 읽는다. 시간 초과 · 쿼터 같은 결과의 사본은 리뷰가 아니다.
+                if mode in _JUDGED_RESULT_MODES:
+                    _safe_print("   결과 폴더에는 사본을 남겼다 — 게이트 · 렌즈 리뷰 판단 · --stats 는 이 결과(종료코드 %d)를 본다." % rc)
+                else:
+                    _safe_print("   결과 폴더에는 이 결과(%s · 종료코드 %d)의 사본을 남겼다 — 리뷰가 수행되지 않은 결과다. 통과가 "
+                                "아니다." % (mode, rc))
             return EXIT_TOOL_ERROR
         return rc
 
@@ -1262,7 +1632,10 @@ def _main(argv, ctx: dict) -> int:
     prompt = _build_prompt(diff_path, files, project_ctx)
     model = args.model
     run = _invoke_schema(agy, model, args, root, schema_path, prompt)
+    _hold_response(ctx, run, model)
     cause, kind, detail = _classify_run(run, structured=True)
+    if cause != "ok":
+        ctx["response"] = None
     calls.append(_call_record("structured", model, run, cause, kind, detail))
     standin = ""
     if _may_substitute(args, cause):
@@ -1281,13 +1654,16 @@ def _main(argv, ctx: dict) -> int:
             mode, body, extra = _quota_cached_result(hit, model, standin=True)
             return finish(mode, body, **extra)
         run = _invoke_schema(agy, model, args, root, schema_path, prompt)
+        _hold_response(ctx, run, model)
         cause, kind, detail = _classify_run(run, structured=True)
+        if cause != "ok":
+            ctx["response"] = None
         calls.append(_call_record("structured", model, run, cause, kind, detail))
-    if cause == "ok":
-        # ⛔ [1.11.1] 여기부터 결과를 쓸 때까지 터지면 응답이 사라진다 — `main` 이 `response_lost` 로 남긴다.
-        #   [3회차 상태 · 적대적 렌즈 low] 응답을 받았다고 확정한 **직후**, 어떤 출력보다 먼저 표시한다. 처음엔 "응답: …" 줄 ·
-        #   쿼터 해제 뒤에 표시해, 그 줄에서 닫힌 파이프가 터지면 `internal_error`(비수행)로 남았다.
-        ctx["response"] = run.stdout
+    # ⛔ [1.11.1] 응답을 받은 뒤 결과를 쓸 때까지 터지면 응답이 사라진다 — `main` 이 `response_lost` 로 남긴다.
+    #   [3회차 상태 · 적대적 렌즈 low] 응답 표시는 어떤 출력보다 먼저 켠다. 처음엔 "응답: …" 줄 · 쿼터 해제 뒤에 켜, 그 줄에서
+    #   닫힌 파이프가 터지면 `internal_error`(비수행)로 남았다.
+    #   [1.11.2 13회차] 표시는 분류 **전에** 켜진다(`_hold_response`). 분류가 `ok` 일 때 여기서 같은 값을 다시 넣던 줄은 변이
+    #   검사에서 등가(지워도 동작이 같다)로 드러나 뺐다 — `ok` 는 rc 0 과 비지 않은 응답을 뜻하므로 표시는 이미 켜져 있다.
     if run.rc is not None:
         _safe_print("응답: %s · %.0f초" % (model, run.elapsed))
 
@@ -1307,7 +1683,8 @@ def _main(argv, ctx: dict) -> int:
         #   결과를 쓰기 전에 터지면 `response_lost` 로 남긴다(구조화 응답과 같다). 원문을 받는 순간 표시한다.
         mode, body, extra = _recover_empty_response(
             agy, model, args, root, diff_path, files, project_ctx,
-            run, cause, detail, calls, on_response=lambda text: ctx.__setitem__("response", str(text)))
+            run, cause, detail, calls,
+            on_response=lambda text, run=None: _hold_text_response(ctx, model, text, run))
         return finish(mode, body, **extra)
 
     payload = _extract_json(run.stdout)
@@ -1580,6 +1957,11 @@ def _fallback_refusal(attempts: List[dict], action: str) -> Optional[Tuple[str, 
 #   담을 수 있다(텍스트 원문은 사람이 읽어야 하고, JSON 이 둘이면 하나가 request_changes 일 수 있다).
 #   [1.11.1] `response_lost` — 응답을 받은 뒤 결과를 쓰기 전에 내부 오류로 끝났다(`main`). 응답이 지적이었을 수 있다.
 _GEMINI_RESPONSE_MODES = ("reviewed", "text_fallback", "parse_failed", "response_lost")
+# [1.11.2 7회차 일반 · 적대적 렌즈 low] 남긴 결과가 판정 · 기록인 mode. 이 밖(시간 초과 · 쿼터 · 민감 경로 · 변경 없음 · 점검 등)은
+#   결과를 남겨도 리뷰가 수행되지 않은 것이다. 화면의 `결과 폴더에는 사본을 남겼다` · `결과를 이미 남겼다` 줄은 SKILL.md 가
+#   "리뷰는 된 것이다 · 남긴 판정이 유효하다" 로 읽는 기준이라 이 mode 일 때만 찍는다 — 처음엔 mode 를 가리지 않고 찍어, 시간
+#   초과 결과의 사본 · 그 뒤의 중단도 "리뷰가 된 것" 으로 읽혔다(1.11.2 가 `--out` 실패 때 사본을 남기며 생긴 경로).
+_JUDGED_RESULT_MODES = frozenset(_GEMINI_RESPONSE_MODES + _LENS_RECORD_MODES)
 _RESPONSE_EXCERPT_CHARS = 4000
 
 
@@ -1895,6 +2277,34 @@ def _folders_outside_session(root: str, diff_path: str) -> List[str]:
     return [root] if _is_within(rfolder, rroot) else [root, folder]
 
 
+def _prepared_names(folder: Optional[str]) -> List[str]:
+    """준비 폴더에 남은 준비 diff 이름(`fallback-*.diff`). 폴더가 없거나 읽지 못하면 빈 목록이다."""
+    if not folder:
+        return []
+    try:
+        return sorted(n for n in os.listdir(folder) if n.startswith("fallback-") and n.endswith(".diff"))
+    except OSError:
+        return []
+
+
+def _say_prepared_left(folder: str, names: List[str], limit: int = 5) -> None:
+    """남은 준비 diff 를 최근 것부터 경로 · 나이로 찍는다(1.11.2). 준비 출력의 `diff:` 줄과 맞춰 볼 수 있게 한다."""
+    now = time.time()
+    aged = []
+    for n in names:
+        try:
+            aged.append((os.path.getmtime(os.path.join(folder, n)), n))
+        except OSError:
+            continue
+    aged.sort(reverse=True)
+    for when, n in aged[:limit]:
+        minutes = max(0, int((now - when) // 60))
+        age = "%d분" % minutes if minutes < 120 else "%d시간" % (minutes // 60)
+        _safe_print("     %s (%s 전)" % (os.path.join(folder, n), age))
+    if len(aged) > limit:
+        _safe_print("     … 외 %d개" % (len(aged) - limit))
+
+
 def _sweep_prepared(folder: str, keep: Optional[str], cutoff: float) -> None:
     """`cutoff`(epoch 초)보다 오래된 준비 diff 를 지운다 — 버린 준비가 코드 전문을 오래 남기지 않게.
 
@@ -1962,13 +2372,17 @@ def _discard_prepared(root: str, sha: Optional[str]) -> int:
     else:
         _safe_print("ℹ 이 범위(sha256 %s)로 준비한 렌즈 리뷰 diff 가 없다 — 지울 것이 없다(exit %d · 리뷰도 기록도 아니다)."
                     % (sha[:12], EXIT_PASSED))
-    try:
-        left = [n for n in os.listdir(folder) if n.startswith("fallback-") and n.endswith(".diff")]
-    except OSError:
-        left = []
+    left = _prepared_names(folder)
     if left:
         _safe_print("⚠ 준비 폴더에 준비 diff %d개가 남았다: %s" % (len(left), folder))
         _safe_print("   다른 범위 · 다른 세션의 준비일 수 있다. 하루가 지나면 다음 준비 · 정리가 지운다 — 지금 지울지는 사용자가 정한다.")
+        if stamp is None:
+            # [1.11.2 — 1.11.1 1회차 상태 렌즈 질문] 범위 리뷰를 보고한 뒤 준비를 다시 하지 않고 커밋 · 리베이스해 범위 바이트가
+            #   바뀌면(병합해 범위가 비는 경우 포함) 짝을 찾지 못한다. 그때 옛 브랜치 전체 diff 가 다음 준비 · 정리까지 남는다 — 어느 파일인지 맞춰 볼 수 있게
+            #   나열한다. 이름으로는 다른 세션의 준비와 가를 수 없어 스스로 지우지 않는다(사본의 세션 표지는 TODOS).
+            _safe_print("   준비한 뒤 범위가 바뀌었으면(커밋 · 리베이스 · 병합) 지금 범위로는 짝을 찾지 못한다. 준비 출력의 `diff:`")
+            _safe_print("   줄에 적힌 파일이 아래에 있으면 이 세션이 만든 준비다 — 그 파일만 지운다:")
+            _say_prepared_left(folder, left)
     return EXIT_PASSED
 
 
@@ -2008,6 +2422,19 @@ def _record_fallback(args, root: str, files: List[str], state: dict, finish) -> 
             _safe_print("   기록: %s · 준비: %s. 준비 diff 는 그 기록을 남길 때 지워졌다."
                         % (existing.get("written_at"), existing.get("prepared_at")))
             _safe_print("   이번 --reviewer · --summary 는 남지 않는다. 렌즈를 다시 띄울 필요는 없다.")
+            # [1.11.2 — 1.11.1 1회차 적대적 렌즈 질문] 지적을 고쳐 다시 준비했지만 `git add` 를 빠뜨린 채 기록만 다시 돌리면,
+            #   1.11.0 은 "준비한 diff 가 없다"(exit 2)로 멈췄는데 1.11.1 은 위 줄과 함께 0 으로 끝나 그 단서가 사라졌다. 게이트는
+            #   어느 판에서든 앞선 기록으로 같은 바이트를 열므로 안전 문제는 아니다 — 종료 코드는 그대로 두고 알린다.
+            # ⚠ [1.11.2 10회차 배선 렌즈 질문 · 사용자 결정 26.11.30] 아래 줄은 그 경우에는 뜨지 않는다 — 스테이징이 그대로면 같은
+            #   범위로 다시 준비해도 같은 바이트라 남은 준비가 없다. 뜨는 것은 준비한 뒤 스테이징이 바뀌었거나, 준비와 기록의 범위
+            #   인자가 다르거나(`--paths` 로 준비하고 `--staged` 로 기록), 다른 세션 · 범위 리뷰의 준비가 남은 경우다. 처음엔 근거를
+            #   "`git add` 를 빠뜨렸을 수 있다" 로 적어, 이 줄이 없으면 스테이징이 맞다고 읽혔다.
+            others = _prepared_names(os.path.dirname(prepared) if prepared else None)
+            if others:
+                _safe_print("   ⚠ 준비 폴더에 다른 내용으로 준비한 diff %d개가 남아 있다 — 준비한 뒤 스테이징이 바뀌었거나 준비와"
+                            % len(others))
+                _safe_print("     기록의 범위 인자가 다르면(예: --paths 로 준비하고 --staged 로 기록) 지금 있다고 한 기록은 앞선 내용의 것이다.")
+                _safe_print("     다른 세션 · 범위 리뷰의 준비일 수도 있다.")
             return EXIT_PASSED
         if same is None:
             why = ("같은 내용으로 준비한 렌즈 리뷰 diff 가 없다 — 준비하지 않았거나, 준비한 뒤 내용이 바뀌었거나, "
@@ -2709,10 +3136,19 @@ def _result_file_name() -> str:
 _RESULT_RETENTION_DAYS = 90
 _COPY_FAILED_NOTE = ("⚠ 결과 폴더에 사본을 남기지 못했다(쓰기 실패 · 믿을 수 없는 폴더) — 게이트 · 렌즈 리뷰 판단 · "
                      "--stats 가 이 결과를 보지 못한다.")
+# [1.11.2 25회차 배선 렌즈 low] `--out` 없이 게이트가 읽지 않는 임시 · 공유 폴더에 남긴 결과(`finish` 의 `unseen`)의 결과 표시 뒤
+#   중단 · 예외 안내 — `--stats` 는 말하지 않는다(공유 폴더는 읽는다 · 임시 폴더는 화면의 경로로 안다). `_say_copy_failed`.
+_UNSEEN_NOTE = ("⚠ 결과를 게이트가 읽는 결과 폴더가 아닌 곳(임시 · 공유 폴더)에 남겼다 — 게이트 · 렌즈 리뷰 판단이 이 결과를 "
+                "보지 못한다.")
+# [1.11.2 21회차 상태 렌즈 low · 27회차 적대적 렌즈 low] Gemini 응답을 믿을 수 있는 결과 폴더에 남기지 못했을 때의 게이트 안내 — 게이트는
+#   같은 내용의 가장 최근 판정 · 기록을 보므로, 이 응답이 빠지면 앞선 렌즈 기록이 커밋을 연다. `finish` 의 `--out` 없는 쓰기 실패와
+#   `_say_gate_without_copy`(`--out` 사본 실패 — `finish` · 결과 표시 뒤 중단)가 찍는다.
+_PRIOR_LENS_NOTE = ("   같은 내용의 앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다 — 지적이 있으면 커밋하지 말고, "
+                    "결과 폴더를 쓸 수 있게 한 뒤 Gemini 리뷰를 다시 돌린다.")
 
 
-def _copy_to_result_dir(payload: dict) -> bool:
-    """`--out` 결과의 **사본**을 결과 폴더에 남긴다(1.10.1). 남겼으면 True.
+def _copy_to_result_dir(payload: dict, sweep: bool = True) -> bool:
+    """`--out` 결과의 **사본**을 결과 폴더에 남긴다(1.10.1). 남겼으면 True. `sweep` 은 `_write_out` 과 같다.
 
     게이트 · 대체 리뷰의 응답 이력(`_attempts`) · `--stats` 는 결과 폴더만 본다.
     ⛔ [1.10.1 대체 리뷰 일반 · 배선 · 적대적 렌즈 low] 결과 폴더를 믿을 수 없으면(링크 · 남의 소유 · Windows 의
@@ -2728,8 +3164,11 @@ def _copy_to_result_dir(payload: dict) -> bool:
         return False
     if _write_out(os.path.join(d, _result_file_name()), payload, quiet=True) is None:
         return False
-    # `--out` 을 주면 `_write_out(args.out, …)` 은 정리하지 않는다 — 이 자리가 그 실행의 유일한 정리 경로다.
-    _sweep_old_results()
+    # `--out` 을 주면 `_write_out(args.out, …)` 은 정리하지 않는다 — `sweep` 이 참이면 이 자리가 그 실행의 정리 경로다.
+    #   [1.11.2 16회차 일반 렌즈] 지금은 두 호출부 모두 `sweep=False` 다: `finish` 는 응답 표시를 끈 뒤 직접 정리하고,
+    #   `_record_failure` 는 정리하지 않는다(신호를 무시하는 구간 안이다 — 다음 정상 실행이 한다).
+    if sweep:
+        _sweep_old_results()
     return True
 
 
@@ -2769,10 +3208,12 @@ def _sweep_old_results() -> None:
 
 
 def _write_out(out_path: Optional[str], payload: dict,
-               quiet: bool = False, announce: bool = True) -> Optional[str]:
+               quiet: bool = False, announce: bool = True, sweep: bool = True) -> Optional[str]:
     """결과 JSON 저장. 반환: 기록한 경로, **실패하면 None**.
 
     `quiet` 는 **시작 시점 무효화**용이다 — 저장 안내를 두 번 찍지 않는다.
+    `sweep=False` 면 보존 기한 정리를 하지 않는다 — 호출부가 응답 표시를 끈 **뒤에** 직접 부르거나(`finish`), 신호를 무시하는
+    구간 안이라 아예 하지 않는다(`_record_failure` — 1.11.2 16회차).
     ⚠ 실패를 어떻게 다룰지는 호출부가 정한다(명시한 `--out` 이면 exit 2).
     """
     try:
@@ -2784,7 +3225,7 @@ def _write_out(out_path: Optional[str], payload: dict,
         if not quiet:
             _safe_print("결과 저장 실패: %s" % exc)
         return None
-    if out_path is None:
+    if out_path is None and sweep:
         _sweep_old_results()             # [1.10.2] 결과 폴더 보존 기한
     if not quiet and announce:
         _safe_print("")
@@ -3074,6 +3515,46 @@ def _default_result_dir() -> str:
                   "이 실행은 --stats 집계에 잡히지 않는다: %s" % fallback)
         return fallback
     return d
+
+
+def _in_gate_dir(path: str) -> bool:
+    """`path` 가 게이트 · 렌즈 리뷰 판단 · `--stats` 가 읽는 결과 폴더(신뢰 상태 ok) 바로 안에 있는가(1.11.2 21회차).
+
+    결과 폴더를 믿을 수 없으면(링크 · 남의 소유 · 만들 수 없음) `_default_result_dir` 가 임시 폴더로, Windows 에서 사용자 폴더를
+    찾지 못하면 공유 폴더로 대체한다 — 쓰기는 성공하지만 게이트(`commit_gate`)는 신뢰 상태 ok 인 결과 폴더만 읽는다.
+    판단하지 못하면 거짓(보지 못한 쪽 — 종료 코드 2)이다.
+    """
+    try:
+        base, trust = _state_dir(create=False)
+        return (base is not None and trust == "ok"
+                and os.path.realpath(os.path.dirname(os.path.abspath(path))) == os.path.realpath(base))
+    except Exception:          # noqa: BLE001 — 판단하지 못하면 닫힌 쪽(보지 못함)
+        return False
+
+
+def _distrusted_dir_hint() -> Optional[str]:
+    """게이트가 결과 폴더를 믿지 않아 **모든** 커밋을 막는 상태면 그 원인과 해결을 담은 안내 줄, 아니면 None(1.11.2 25회차).
+
+    게이트(`commit_gate`)는 `_state_dir` 의 신뢰 상태가 ok 가 아니면 같은 내용의 렌즈 기록이 있어도 막는다 — 그때 '같은 내용의
+    앞선 렌즈 기록이 있으면 커밋이 열린다' 는 틀린 안내다. 판정 · 응답을 결과 폴더에 남기지 못한 안내(`finish` 의 2 ·
+    `_say_internal_error` · 결과 표시 뒤 중단)가 모두 이 한 곳으로 원인을 가른다.
+    ⛔ [25회차 일반 · 호환성 · 배선 렌즈 low · 사용자 결정 26.12.07] 처음엔(24회차) `finish` 의 안내만 신뢰 상태를 봐, 같은 상태의
+      응답 뒤 내부 오류 · 중단은 '앞선 렌즈 기록으로 커밋이 열린다 · 결과 폴더를 확인한다' 를 찍었다 — 다시 돌려도 같은 이유로
+      막혔고 원인(Windows 의 %LOCALAPPDATA%)은 보이지 않았다.
+    ⛔ [24회차 호환성 렌즈 low · 사용자 결정 26.12.06] Windows 에서 %LOCALAPPDATA% 가 없으면 결과 폴더가 공유 임시 폴더(shared)다 —
+      원인은 링크 · 소유자가 아니라 그 환경 변수다(`_trust_refusal` · 게이트도 원인을 '공유 임시 폴더' 로 알린다).
+    판단하지 못하면 None 이다 — 부르는 쪽의 일반 안내('커밋하지 말 것')로 간다.
+    """
+    try:
+        base, trust = _state_dir(create=False)
+    except Exception:          # noqa: BLE001 — 원인을 가르지 못하면 일반 안내
+        return None
+    if base is not None and trust == "ok":
+        return None
+    if trust == "shared":
+        return ("게이트는 공유 임시 폴더(%LOCALAPPDATA% 가 없다)의 결과를 믿지 않아 커밋을 막는다 — LOCALAPPDATA 를 설정한 뒤 "
+                "Gemini 리뷰를 다시 돌린다.")
+    return "게이트는 결과 폴더를 믿을 수 없어 커밋을 막는다 — 결과 폴더(링크 · 소유자)를 고친 뒤 Gemini 리뷰를 다시 돌린다."
 
 
 _QUOTA_STATE_NAME = "quota-state.json"
@@ -4203,12 +4684,20 @@ def _retry_as_text(agy: str, model: str, args, root: str, diff_path: str,
     #   리뷰**가 온전한 리뷰로 저장된다 — 판정 줄까지만 오고 지적이 잘리면
     #   사람이 읽어도 통과로 읽힌다. 부분이라도 건질지 고민했으나, 어디서
     #   잘렸는지 알 수 없는 원문은 '지적 없음' 과 구분되지 않아 버린다.
+    # ⛔ [1.11.1 3회차 적대적 · 테스트 렌즈] 원문을 받은 **직후**, 아래 출력보다 먼저 알린다(`main` 의 `response_lost`).
+    # ⛔ [1.11.2 14회차 적대적 렌즈 low · 사용자 결정 26.12.02] 구조화 호출(`_hold_response`)과 같게 **분류하기 전에** 알린다.
+    #   처음엔 분류해 `ok` 로 확정한 뒤에 알려, 그 사이의 SIGTERM · Ctrl+C 가 `interrupted`(비수행)로 남았다 — 구조화 응답은 이미
+    #   비어 응답 표시가 꺼진 뒤라, 게이트가 같은 내용의 앞선 렌즈 기록으로 커밋을 열었다. 분류가 `ok` 가 아니면 곧바로 거둔다
+    #   (`on_response(None)`) — 그 짧은 틈에 든 중단만 리뷰가 아닌 출력을 `response_lost` 로 남긴다(막는 쪽으로 틀린다).
+    #   분류 뒤에 다시 알리던 줄은 두지 않는다 — `ok` 는 rc 0 과 비지 않은 원문을 뜻해 이미 알린 뒤다(13회차의 등가 변이 교훈).
+    held = bool(on_response is not None and run.rc == 0 and (run.stdout or "").strip())
+    if held:
+        on_response(run.stdout, run)
     # [1.4.0] 두 판정은 이제 `_classify_run` 한 곳에 있다(구조화 호출과 같은 규칙).
     cause, kind, detail = _classify_run(run, structured=False)
     text = run.stdout if cause == "ok" else ""
-    if text and on_response is not None:
-        # ⛔ [1.11.1 3회차 적대적 · 테스트 렌즈] 원문을 받은 **직후**, 아래 출력보다 먼저 알린다(`main` 의 `response_lost`).
-        on_response(text)
+    if held and not text:
+        on_response(None)
     if cause == "ok":
         note = "응답 있음"
     elif cause == "timeout" and kind == "hard":
@@ -4343,7 +4832,7 @@ _SEV_MARK = {"critical": "[CRITICAL]", "high": "[HIGH]",
              "medium": "[MEDIUM]", "low": "[LOW]"}
 
 # 종료 코드. [26.08.25] 5 · 6 을 뒤에 붙였고, [1.4.0] 8 을 붙였다(0~6 의 뜻은 그대로 —
-#   4 의 원인만 여럿으로 갈렸다). 중단은 128 + 신호 번호(130 · 143).
+#   4 의 원인만 여럿으로 갈렸다). 중단은 128 + 신호 번호(130 · 143, SIGHUP 이면 129).
 EXIT_PASSED = 0
 EXIT_PARSE_FAILED = 1
 EXIT_TOOL_ERROR = 2
@@ -4362,16 +4851,34 @@ EXIT_LENS_PREPARED = 9
 _EXIT_TABLE = (
     ("0", "통과: 주 모델의 approve · approve_with_comments (--record-lens 기록함 · 이미 기록돼 있음, "
           "--discard-lens 지움 · 지울 것 없음: 판정은 아니다)"),
-    ("1", "파싱 실패 · 내부 오류 · 응답 뒤 내부 오류(response_lost): 판정하지 않았다"),
-    ("2", "실행 실패: git · agy 없음, agy 가 실패를 알림(모델명 · 인증), --out · 렌즈 리뷰 기록에 못 씀, 렌즈 리뷰 준비 · 기록 거부, "
-          "--discard-lens 실패"),
+    # [1.11.2 3회차 일반 · 배선 렌즈 low] 결과를 남긴 **뒤의** 중단 · 내부 오류는 남긴 결과를 덮지 않는다 — 그 결과가 유효하다.
+    # [1.11.2 15회차 일반 렌즈 low] 남긴 결과가 판정 · 기록이 아니면(시간 초과 등) 그 뒤의 내부 오류 안내도 mode 를 붙인다 — 130 행처럼.
+    ("1", "파싱 실패 · 내부 오류 · 응답 뒤 내부 오류(response_lost): 판정하지 않았다. 결과를 남긴 뒤의 내부 오류면 "
+          "남긴 결과가 유효하다('결과를 이미 남겼다' 줄). '리뷰가 수행되지 않은 결과(mode)를 이미 남겼다' 줄이면 "
+          "리뷰가 안 된 것이다"),
+    # [1.11.2 4회차 일반 렌즈 low] `--out` 에만 못 쓰고 결과 폴더에 사본을 남긴 실행은 리뷰가 된 것이다 — 게이트 · 렌즈 준비가
+    #   그 판정을 본다(사용자 결정 26.11.26: 승인 사본으로 게이트가 여는 것은 그대로 두고 문서화한다).
+    ("2", "실행 실패: git · agy 없음, agy 가 실패를 알림(모델명 · 인증), --out · 렌즈 리뷰 기록에 못 씀, --out 없이 받은 Gemini 응답을 "
+          "게이트가 읽는 결과 폴더에 남기지 못함(쓰기 오류 · 믿을 수 없는 폴더: 게이트가 그 응답을 보지 못한다, 쓰기 오류면 "
+          "앞선 렌즈 기록으로 커밋이 열리니 지적이 있으면 커밋하지 않는다), 렌즈 리뷰 준비 · 기록 거부, "
+          "--discard-lens 실패. --out 에만 못 쓰고 결과 폴더에 판정 사본을 남겼으면('결과 폴더에는 사본을 남겼다' 줄) "
+          "리뷰는 된 것이다: 게이트 · 렌즈 준비는 그 판정을 본다(줄의 종료코드가 6 · 1 이면 판정이 없는 응답이다: "
+          "텍스트 원문 · 파싱 실패). 시간 초과 · 쿼터 같은 결과의 사본이면 "
+          "'리뷰가 수행되지 않은 결과다' 줄이 나온다: 리뷰가 안 된 것이다"),
     ("3", "민감 경로: Gemini 전송 · 렌즈 준비 · 기록 중단 (사용자 승인 뒤 --allow-sensitive)"),
     ("4", "리뷰 안 됨: 시간 초과 · 쿼터 · 모델 무응답 · 빈 응답"),
     ("5", "request_changes (모르는 판정값 포함)"),
     ("6", "텍스트로만 받음: 사람이 원문을 읽어야 한다"),
     ("8", "--staged · --paths 인데 커밋할 변경이 없다 (--allow-empty 면 0)"),
     ("9", "--lens 준비함: 리뷰가 아니다. 렌즈를 띄워 리뷰를 마치고 --record-lens 로 기록해야 끝난다"),
-    ("130 · 143", "중단 (Ctrl+C · 종료 신호)"),
+    # [1.11.2 11회차 일반 렌즈 low] SIGHUP(터미널 닫힘)은 129 다 — 표에 없으면 "표에 없는 코드는 통과가 아니다" 로 남긴 판정을
+    #   리뷰 안 됨으로 읽었다. [12회차 호환성 렌즈 질문 · 사용자 결정 26.12.01] 129 는 POSIX 에서만 나온다고 적는다.
+    ("130 · 143 · 129", "중단 (Ctrl+C · 종료 신호 · 129 는 SIGHUP 터미널 닫힘, POSIX 만: Windows 에서 콘솔을 닫으면 "
+                  "표에 없는 코드). Gemini 응답 뒤의 중단은 response_lost 로 남는다(agy 가 끝난 뒤 응답을 넘겨받기 "
+                  "전의 아주 짧은 틈에 든 중단만 interrupted 로 남는다: 남은 위험). "
+                  "결과를 남긴 뒤의 중단이면 "
+                  "남긴 결과가 유효하다('결과를 이미 남겼다' 줄). '리뷰가 수행되지 않은 결과(mode)를 이미 남겼다' 줄이면 "
+                  "리뷰가 안 된 것이다"),
 )
 
 # mode → 종료 코드. `reviewed` · `no_changes` · `interrupted` · `not_run` 은 상황에 따라
@@ -4379,7 +4886,9 @@ _EXIT_TABLE = (
 _MODE_EXIT = {
     "parse_failed": EXIT_PARSE_FAILED,
     "internal_error": EXIT_PARSE_FAILED,
-    "response_lost": EXIT_PARSE_FAILED,    # [1.11.1] 응답 뒤 내부 오류 — 판정 쪽이다(`_GEMINI_RESPONSE_MODES`)
+    # [1.11.1] 응답 뒤 내부 오류 — 판정 쪽이다(`_GEMINI_RESPONSE_MODES`). [1.11.2] 응답 뒤 중단도 이 mode 이고, 그때 종료 코드는
+    #   신호 관례(130 · 143, SIGHUP 이면 129)다(`_record_interrupt` 가 준다).
+    "response_lost": EXIT_PARSE_FAILED,
     "tool_error": EXIT_TOOL_ERROR,
     "model_unavailable": EXIT_TOOL_ERROR,
     "sensitive_blocked": EXIT_SENSITIVE,
@@ -4493,5 +5002,44 @@ def _severity(finding: dict) -> Optional[str]:
     return sev if isinstance(sev, str) else None
 
 
+def _detach_dead_output() -> None:
+    """출력이 죽었으면(닫힌 파이프 · 닫힌 터미널의 EIO · 디스크 가득) 표준 출력 · 오류를 os.devnull 로 돌린다.
+
+    ⛔ [1.11.2 12회차 배선 렌즈 질문 · 사용자 결정 26.12.01] 함수 안에서 출력 실패를 잡아도(`_record_interrupt` 등), 버퍼에 남은
+      내용을 인터프리터가 종료할 때 다시 쓰다 실패하면 **종료 코드가 120 으로 바뀐다**(26.12.01 실측: `/dev/full` 로 보낸
+      `sys.exit(129)` 가 120). 터미널을 닫아 SIGHUP 으로 끝난 실행이 129 가 아니라 표에 없는 120 으로 끝났다. Python 문서가
+      BrokenPipeError 에 권하는 방법대로, 비우기에 실패한 스트림의 fd 를 os.devnull 로 바꿔 종료 때의 비우기가 성공하게 한다.
+    출력이 살아 있으면 비우기만 하고 아무것도 바꾸지 않는다. fd 가 없는 대체 스트림(StringIO 등)이면 그대로 둔다.
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+            continue
+        except Exception:          # noqa: BLE001 — BrokenPipeError · EIO · ENOSPC · 닫힌 파일
+            pass
+        try:
+            fd = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(fd, stream.fileno())
+            finally:
+                os.close(fd)
+        except Exception:          # noqa: BLE001 — fileno 가 없는 스트림: 종료 코드를 지킬 수단이 없다
+            pass
+
+
+def _run(argv=None) -> int:
+    """스크립트 진입점 — `main()` 의 종료 코드를 출력이 죽어도 그대로 내보낸다(`_detach_dead_output`).
+
+    `main()` 이 SystemExit(argparse 오류 · `--version`)로 끝나도 같은 정리를 거친다.
+    """
+    try:
+        return main(argv)
+    finally:
+        _detach_dead_output()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run())

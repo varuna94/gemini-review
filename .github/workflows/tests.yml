@@ -1,17 +1,37 @@
 # [1.4.0 결정 7] 가드가 조용히 죽는 것을 사람이 스위트를 돌리는 데 기대지 않는다.
 #   - 스위트: ubuntu · windows 의 3.12, 그리고 ubuntu 의 3.9(선언한 하한 검증)
 #     (Windows 는 신호 · POSIX 권한 · bash 블록 검사를 건너뜀으로 알린다)
-#   - 변이 검사: ubuntu 만 — 몇몇 변이의 기대 문구가 POSIX 전용 검사에서 나온다.
+#   - 변이 검사: ubuntu 만 — 몇몇 변이의 기대 문구가 POSIX 전용 검사에서 나온다. [1.11.2] 변이 검사 컨테이너 안에서 돈다.
 # ⚠ 실제 agy 는 부르지 않는다(인증이 없다). 테스트의 가짜 subprocess 가 진짜 프로세스를 막는다.
 # ⚠ Windows 러너는 한국어 로캘(cp949)이 아니다 — 실제 cp949 콘솔 확인은 TODOS.md 에 남아 있다.
 name: tests
 
+# [1.11.2 13회차 일반 · 상태 · 적대적 렌즈 질문 · 사용자 결정 26.12.01] push 는 main 과 릴리스 태그(v*)에서만 돈다 — 기능 브랜치는
+#   PR 을 열어야 CI 가 돈다. 모든 브랜치에서 돌면 같은 저장소 PR 브랜치에 push 할 때 push · pull_request 두 실행이 한 커밋에
+#   생기고, 둘을 한 그룹에 넣으면(12회차) 하나가 큐 순서대로 취소돼 병합 결과(refs/pull/N/merge)가 검사되지 않거나 PR 에
+#   '취소됨' 체크가 남았다. 다른 그룹에 두면 변이 조각이 두 벌(12개) 돈다.
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
+
+# [1.11.2 8회차 상태 렌즈 medium] 같은 브랜치 · PR 에 새로 push 하면 앞선 실행을 취소한다 — 변이 조각은 한 시간 넘게 돌아,
+#   연달아 push 하면 몇 시간짜리 작업이 겹쳐 돌았다.
+#   [1.11.2 9회차 상태 렌즈 질문 · 사용자 결정 26.11.30] main 푸시에도 건다 — 뒤 커밋이 앞 내용을 담는다. 릴리스 태그 푸시는
+#   ref(refs/tags/v…)가 달라 다른 그룹이므로 취소되지 않고, 태그를 붙인 커밋의 결과가 끝까지 남는다.
+#   [1.11.2 13회차 사용자 결정 26.12.01] push 를 main · 태그로 좁혀(위 on:) 한 커밋에 push · pull_request 실행이 함께 생기지
+#   않는다 — 그룹은 ref 하나로 충분하다(12회차의 head_ref 식은 뺐다). PR 은 refs/pull/<N>/merge 라 PR 마다, 포크의 같은 이름
+#   브랜치(patch-1 등)도 서로 다른 그룹이다. head_ref(브랜치 이름)로 묶으면 두 포크의 PR 이 서로를 취소한다.
+#   [1.11.2 26회차 상태 렌즈 질문 · 사용자 결정 26.12.07] main 과 릴리스 태그를 같은 커밋으로 푸시하면 두 실행의 ref 가 달라 같은
+#   커밋에 변이 조각 6개가 두 벌 돈다 — 맞바꿈으로 둔다. 태그 실행이 끝까지 남게 한 9회차 결정의 대가이고 출시 때만 생긴다. 태그
+#   실행에서 변이를 건너뛰면, 같은 커밋의 main 실행이 다음 main 푸시로 취소될 때 태그 커밋의 변이 결과가 남지 않는다.
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   suite:
@@ -33,6 +53,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        # [1.11.2 15회차 보안 렌즈 질문] PR 코드의 테스트가 러너에서 바로 돈다 — 스위트는 git 자격 증명이 필요 없으니 토큰을
+        #   .git/config 에 남기지 않는다(변이 작업과 같다).
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -46,14 +70,25 @@ jobs:
   mutation:
     runs-on: ubuntu-latest
     needs: suite
+    # ⛔ [1.11.2 8회차 상태 · 호환성 · 테스트 · 일반 · 적대적 렌즈 medium] 변이를 번호로 조각 내어 작업마다 하나씩 돌린다.
+    #   작업 하나에 전부를 돌리면 GitHub 호스팅 러너의 작업 상한(6시간)을 넘는다. 조각 수를 바꾸면 아래 `--shard` 의 N 도 함께
+    #   바꾼다(스위트가 둘이 맞는지 본다). 상한(300분)은 플랫폼 상한보다 짧게 명시한다. 조각 하나가 이만큼 걸리기 시작하면 조각 수를 늘린다.
+    #   [1.11.2 29회차 · 25회차 상태 렌즈 질문의 사용자 결정 26.12.07] 6조각이다. 최종본 전체 실측(2026-12-07 · 개발 PC 의 3.12
+    #   컨테이너 하나)이 변이 439개 13시간 43분(변이 하나 약 112초)이라, 4조각이면 조각 하나가 개발 PC 속도로 약 210분이고 상한까지
+    #   여유가 약 1.4배뿐이었다. 6조각이면 약 140분(약 2.1배)이다. 1.11.1 의 스위트는 개발 PC 컨테이너에서 64초인데 CI 변이 작업
+    #   (211개 · 70분)에서는 변이 하나 약 20초였다. CI 러너가 더 빠를 공산이 크지만, 지금 스위트로 잰 값이 아니어서 기대지 않는다.
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+        # [1.11.2 9회차 보안 렌즈 질문] 컨테이너는 .git 을 포함한 저장소를 /src 로 붙인다 — 변이된 코드가 checkout 이
+        #   .git/config 에 남기는 토큰을 읽지 못하게 남기지 않는다(이 작업은 git 자격 증명이 필요 없다 · 네트워크도 꺼져 있다).
         with:
-          python-version: "3.12"
-      - name: git identity
-        run: |
-          git config --global user.email ci@example.com
-          git config --global user.name ci
-      - name: 변이 검사 (가드를 되돌리면 기대한 이유로 빨개지는가)
-        run: python tests/mutation_check.py
+          persist-credentials: false
+      # [1.11.2] 변이 검사는 이 저장소의 변이 검사 컨테이너 안에서만 돈다(파일을 지우는 변이가 있다 — 26.11.22 사고).
+      #   러너의 docker 로 같은 스크립트를 돌린다. git identity 와 python 은 이미지 안에 있다.
+      - name: 변이 검사 (가드를 되돌리면 기대한 이유로 빨개지는가 · 조각 ${{ matrix.shard }}/6)
+        run: sh tests/run_mutation_container.sh --shard ${{ matrix.shard }}/6

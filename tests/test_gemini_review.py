@@ -15,6 +15,7 @@ import contextlib
 import ast
 import atexit
 import datetime
+import errno
 import hashlib
 import importlib.util
 import json
@@ -782,6 +783,21 @@ def _read_json(path):
         return json.load(fh)
 
 
+def _held_calls(result):
+    """결과 JSON 의 `_meta.calls` 가운데 미분류(`unclassified`) 호출의 (단계, 원인) 목록 — 응답 뒤 중단이 보충한 보류 호출이다
+    (1.11.2 15회차 배선 렌즈 low)."""
+    calls = (result.get("_meta") or {}).get("calls") or []
+    return [(c.get("stage"), c.get("cause")) for c in calls if c.get("cause") == "unclassified"]
+
+
+def _held_usage(result):
+    """미분류 호출에 실린 토큰 — 구조화 호출은 `usage.input_tokens`, 텍스트 호출은 `usage_unavailable` 값(1.11.2 16회차 테스트
+    렌즈 low). (단계, 원인)만 보면 보충이 응답한 호출 대신 엉뚱한 호출을 넘겨도 초록이었다 — `--stats` 가 그 토큰을 빠뜨린다."""
+    calls = (result.get("_meta") or {}).get("calls") or []
+    return [c.get("usage_unavailable") or (c.get("usage") or {}).get("input_tokens")
+            for c in calls if c.get("cause") == "unclassified"]
+
+
 def _check_out_never_keeps_stale_result(gr):
     """`--out` 에 **직전 실행의 결과가 남는 경로가 없다.**
 
@@ -866,7 +882,9 @@ def _check_write_out_is_atomic(gr):
         try:
             body = _read_json(out)
             ok = body == {"mode": "in_progress"}
-        except ValueError:
+        except (ValueError, OSError):
+            # [1.11.2 18회차 테스트 렌즈 low] 파일이 사라진 것도 깨진 것이다 — 처음엔 ValueError 만 잡아, 임시 파일 없이 대상에 바로
+            #   쓰다 정리가 대상을 지우는 경우(변이 「원자적 기록 제거」)엔 이 검사가 FileNotFoundError 로 죽어 실패 문구가 없었다.
             ok = False
         leftovers = [n for n in os.listdir(sandbox) if n != "out.json"]
         yield (None if ok and not leftovers else
@@ -989,6 +1007,9 @@ import importlib.util, json, os, signal, subprocess, sys
 #   시작하고 자식에게도 그대로 물려준다. 그러면 이 검사의 SIGINT 가 닿지 않아 30초 뒤
 #   kill -9(종료 코드 -9)로 끝나, 코드 회귀처럼 보였다. Ctrl+C 가 오는 환경을 재현한다.
 signal.signal(signal.SIGINT, signal.default_int_handler)
+# [1.11.2 33회차 · 사용자 결정 26.12.09] 32회차부터 물려받은 SIGTERM 무시에는 처리기를 달지 않는다 — 러너를 SIGTERM 무시 상태로
+#   띄워도(trap "" TERM 등) 이 자식이 신호를 받게 기본으로 되돌린다.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 spec = importlib.util.spec_from_file_location("gemini_review", sys.argv[1])
 gr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gr)
@@ -1097,6 +1118,24 @@ def _check_signal_cleans_up(gr):
             _rmtree_sandbox(sandbox, sandbox)
 
 
+def _sigterm_to_default():
+    """SIGTERM 을 기본 처리로 두고 원래 처리기를 돌려준다 — 끝나면 `_sigterm_restore` 로 되돌린다(1.11.2 33회차).
+
+    ⛔ [1.11.2 33회차 일반 · 테스트 · 상태 렌즈 질문 · 사용자 결정 26.12.09] 32회차부터 `main()` 은 물려받은 SIGTERM 무시에 처리기를
+      달지 않는다(물려받은 무시 존중). 러너를 SIGTERM 무시 상태로 띄우면(`trap '' TERM` 등) 진짜 SIGTERM 에 기대는 검사가 신호를
+      보내지 못하거나 자식이 신호를 무시해, 코드 결함 없이 빨개졌다. SIGINT 를 기본 처리기로 두고 시작하는 것과 같은 까닭이다.
+    """
+    runner_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    return runner_term
+
+
+def _sigterm_restore(runner_term):
+    """`_sigterm_to_default` 가 돌려준 처리기로 되돌린다 — 알 수 없는 처리기(None · C 수준)는 그대로 둔다."""
+    if runner_term is not None:
+        signal.signal(signal.SIGTERM, runner_term)
+
+
 def _sigterm_self(before):
     """같은 프로세스에 진짜 SIGTERM 을 보낸다 — `main()` 이 **자기 처리기를 설치했을 때만**. 보냈으면 True.
 
@@ -1115,6 +1154,95 @@ def _sigterm_self(before):
     return True
 
 
+def _check_sigint_marks_first_signal(gr):
+    """Ctrl+C 도 첫 신호 표지(`fired`)를 켜고, 처리기는 설치한 역순으로 되돌리며, `suppress` 는 SIGINT 무시를 건 **뒤에** 표지를
+    켠다(1.11.2 24회차 적대적 · 상태 렌즈 low · 사용자 결정 26.12.06).
+
+    ⛔ 파이썬 기본 처리기는 표지를 켜지 않아, 앞선 신호가 모두 Ctrl+C 면 중단 · 예외 갈래의 첫 `suppress()` 전에 처리된 SIGTERM 이
+      `main()` 밖으로 빠졌다(기록 없음 · 게이트가 앞선 렌즈 기록으로 연다). `signal.signal` 은 처리기를 바꾸기 전에 대기 중인 신호부터
+      처리해, 표지를 먼저 켜면 그 자리의 Ctrl+C 뒤 무시를 다시 걸지 못했다. 진짜 신호는 설치된 처리기가 있을 때만 보낸다.
+    """
+    import threading
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        yield _Skip("Windows · 메인 스레드가 아닌 곳에서는 신호를 보내지 않는다")
+        return
+    host_int = signal.getsignal(signal.SIGINT)
+    runner_term = _sigterm_to_default()
+    host_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        restore, suppress = gr._install_signal_handlers()
+        got = []
+        try:
+            try:
+                os.kill(os.getpid(), signal.SIGINT)
+                got.append("Ctrl+C 가 올라오지 않음")
+            except KeyboardInterrupt:
+                got.append("int")
+            try:
+                got.append("term-ignored" if _sigterm_self(host_term) else "term-unsent")
+            except gr._Interrupted:
+                got.append("term-raised")
+            # [1.11.2 25회차 테스트 렌즈 low · 사용자 결정 26.12.07] 첫 신호 뒤의 Ctrl+C 도 다시 끊지 않는다(`int_handler` 의 표지
+            #   가드) — 처음엔 SIGINT 를 한 번만 보내, 그 가드를 지워도 초록이었다. 지우면 기록 · 정리 도중 연타한 Ctrl+C 가 그
+            #   자리를 다시 끊는다.
+            try:
+                os.kill(os.getpid(), signal.SIGINT)
+                got.append("int-ignored")
+            except KeyboardInterrupt:
+                got.append("int-raised")
+        finally:
+            restore()
+        yield (None if got[:2] == ["int", "term-ignored"] else
+               "Ctrl+C 가 첫 신호 표지(fired)를 켜지 않는다 — 그 뒤의 SIGTERM 이 다시 끊는다: %r" % got)
+        yield (None if got[2:] == ["int-ignored"] else
+               "첫 신호 뒤의 Ctrl+C 가 다시 끊는다(int_handler 의 표지 가드): %r" % got)
+        restore, suppress = gr._install_signal_handlers()
+        suppress()
+        restore()
+        back = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+        yield (None if back == (signal.default_int_handler, host_term) else
+               "신호 처리기를 설치한 역순으로 되돌리지 않았다(SIGINT 는 두 번 바뀐다): %r" % (back,))
+        restore, suppress = gr._install_signal_handlers()
+        real_signal = signal.signal
+        tripped = []
+
+        def flaky_signal(sig, handler_):
+            # 처리기를 바꾸기 전에 대기 중이던 Ctrl+C 가 처리된 것과 같다.
+            if handler_ is signal.SIG_IGN and not tripped:
+                tripped.append(1)
+                raise KeyboardInterrupt
+            return real_signal(sig, handler_)
+        ignored = False
+        try:
+            with _patched(signal, "signal", flaky_signal):
+                try:
+                    suppress()
+                except KeyboardInterrupt:
+                    pass
+                suppress()
+            ignored = signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        finally:
+            restore()
+        yield (None if tripped and ignored else
+               "suppress 가 SIGINT 무시를 걸기 전에 표지를 켜, 다시 불러도 무시를 걸지 못한다(끼어든 Ctrl+C %s)" % bool(tripped))
+        # SIGINT 가 기본 처리기가 아니면(호스트가 단 처리기) `int_handler` 를 걸지 않는다 — 그때 `suppress` 의 무시를 되돌리는 것은
+        #   `suppress` 가 저장한 처리기뿐이다(기본 처리기일 때는 설치 단계의 저장이 대신 되돌려, 그 저장이 빠져도 드러나지 않는다).
+        def host_handler(signum, frame):
+            return None
+        signal.signal(signal.SIGINT, host_handler)
+        restore, suppress = gr._install_signal_handlers()
+        kept = signal.getsignal(signal.SIGINT) is host_handler
+        suppress()
+        restore()
+        yield (None if kept and signal.getsignal(signal.SIGINT) is host_handler else
+               "SIGINT 처리기 미복원 — 기본이 아닌 처리기(호스트)를 바꾸지 않고 두었다가 되돌려야 한다: 설치 뒤 그대로 %s · 끝 %r"
+               % (kept, signal.getsignal(signal.SIGINT)))
+    finally:
+        signal.signal(signal.SIGINT, host_int if host_int is not None else signal.default_int_handler)
+        _sigterm_restore(runner_term)
+
+
 def _check_signal_handlers_restored(gr):
     """`main()` 이 끝나면 — **중단됐을 때도** — 신호 처리기가 원래대로 돌아온다.
 
@@ -1125,7 +1253,13 @@ def _check_signal_handlers_restored(gr):
     if os.name == "nt":
         yield _Skip("Windows 신호 처리기 비교 생략")
         return
+    runner_term = _sigterm_to_default()
     before = signal.getsignal(signal.SIGTERM)
+    # [1.11.2 2회차 테스트 · 배선 렌즈 low] 중단 갈래는 SIGINT 도 무시로 바꾼다(`suppress`) — 되돌리는지 본다. 물려받은 무시
+    #   상태(백그라운드 실행)면 바꾸기 전과 같아 비교가 무의미하므로, 기본 처리기로 두고 보고 끝나면 원래대로 둔다.
+    host_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    before_int = signal.getsignal(signal.SIGINT)
     sandbox = tempfile.mkdtemp(prefix="gr_test_sigrestore_")
     try:
         _main_inprocess(gr, ["--out", os.path.join(sandbox, "o.json")], sandbox)
@@ -1166,6 +1300,8 @@ def _check_signal_handlers_restored(gr):
             problems.append("exit %s" % rc)
         if after is not before:
             problems.append("처리기 미복원")
+        if signal.getsignal(signal.SIGINT) is not before_int:
+            problems.append("SIGINT 처리기 미복원(%r)" % (signal.getsignal(signal.SIGINT),))
         if not seen or os.path.exists(seen[0]):
             problems.append("임시 폴더를 즉시 지우지 않음")
         body = _read_json(out)
@@ -1178,6 +1314,9 @@ def _check_signal_handlers_restored(gr):
         yield (None if not problems else
                "중단된 main() 뒤 정리 · 복원 실패: %s" % " · ".join(problems))
     finally:
+        if host_int is not None:
+            signal.signal(signal.SIGINT, host_int)
+        _sigterm_restore(runner_term)
         _rmtree_sandbox(sandbox, sandbox)
 
 
@@ -1193,6 +1332,7 @@ def _check_sigterm_during_sigint_cleanup(gr):
         return
     sandbox = tempfile.mkdtemp(prefix="gr_test_sigmix_")
     real_mkdtemp = tempfile.mkdtemp
+    runner_term = _sigterm_to_default()
     before = signal.getsignal(signal.SIGTERM)
     sent = []
     unsent = []
@@ -1243,7 +1383,88 @@ def _check_sigterm_during_sigint_cleanup(gr):
         yield (None if rc == 130 and mode == "interrupted" else
                "Ctrl+C 정리 중 SIGTERM 뒤 exit %s · mode %r (기대 130 · interrupted)" % (rc, mode))
     finally:
+        _sigterm_restore(runner_term)
         _rmtree_sandbox(sandbox, sandbox)
+
+
+def _check_signal_checks_survive_ignored_sigterm(gr):
+    """러너가 SIGTERM 을 무시한 채 시작해도 진짜 SIGTERM 에 기대는 검사가 거짓으로 빨개지지 않는다(1.11.2 33회차).
+
+    ⛔ [1.11.2 33회차 일반 · 테스트 · 상태 렌즈 질문 · 사용자 결정 26.12.09] 무시 상태의 러너를 흉내 내(SIG_IGN) 그 검사들을 다시
+      돌린다 — 검사마다 SIGTERM 을 기본으로 두고 시작하지 않으면(`_sigterm_to_default` · 자식 스크립트) 여기서 빨개진다. 끝나면
+      러너의 무시가 그대로인지도 본다.
+    """
+    import threading
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        yield _Skip("Windows · 메인 스레드가 아닌 곳에서는 신호를 보내지 않는다")
+        return
+    runner = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    failed = []
+    try:
+        for check in (_check_signal_cleans_up, _check_sigint_marks_first_signal, _check_signal_handlers_restored,
+                      _check_sigterm_during_sigint_cleanup, _check_restore_skips_foreign_handler):
+            for res in check(gr):
+                if res is not None and not isinstance(res, _Skip):
+                    failed.append("%s: %s" % (check.__name__, str(res)[:200]))
+        still = signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        if runner is not None:
+            signal.signal(signal.SIGTERM, runner)
+    yield (None if not failed and still else
+           "SIGTERM 을 무시한 러너에서 신호 검사가 거짓으로 빨개지거나 러너의 무시를 되돌리지 않는다: %s · 끝난 뒤 무시 %s"
+           % (failed, still))
+
+
+def _check_inherited_signal_ignore_kept(gr):
+    """물려받은 무시(SIG_IGN)는 SIGTERM · SIGHUP 도 그대로 둔다 — `nohup` 으로 돌린 리뷰는 터미널을 닫아도 끝까지 돈다(1.11.2).
+
+    ⛔ [1.11.2 32회차 일반 렌즈 질문 · 사용자 결정 26.12.08] 처음엔(1.11.1 부터) 두 신호에 무조건 처리기를 달아 `nohup` 의 SIGHUP
+      무시를 덮었다 — 터미널을 닫으면 129 로 끊기고 interrupted 로 남았다. SIGINT 는 24회차부터 물려받은 무시를 존중했다.
+    진짜 신호를 이 프로세스에 보낸다 — 무시 상태이거나 처리기가 있을 때만 보낸다(기본 동작이면 러너가 죽는다 · `_sigterm_self`).
+    """
+    if os.name == "nt":
+        yield _Skip("Windows 에는 SIGHUP 이 없고, os.kill(SIGTERM) 은 잡을 수 없는 강제 종료다")
+        return
+    for name in ("SIGHUP", "SIGTERM"):
+        sig = getattr(signal, name)
+        host = signal.getsignal(sig)
+        sandbox = tempfile.mkdtemp(prefix="gr_test_sigign_")
+        sent = []
+        try:
+            signal.signal(sig, signal.SIG_IGN)       # nohup 처럼 물려받은 무시
+
+            def ignored_invoke(agy, model, args, root, schema_path, prompt, sig=sig):
+                cur = signal.getsignal(sig)
+                if cur is signal.SIG_IGN or callable(cur):
+                    sent.append(cur is signal.SIG_IGN)
+                    os.kill(os.getpid(), sig)        # 터미널이 닫힌 것처럼
+                    deadline = time.time() + 0.3
+                    while time.time() < deadline:    # 처리기가 있으면 이 사이에 불린다
+                        time.sleep(0.01)
+                return gr._AgyRun(0, stdout=json.dumps({"verdict": "approve", "summary": "t", "findings": []}))
+
+            out = os.path.join(sandbox, "o.json")
+            env = _state_env(sandbox)
+            with _contained(gr, sandbox), _quiet(), _patched(os, "environ", env), \
+                    _patched(gr, "_find_agy", lambda *a, **k: "agy"), \
+                    _patched(gr, "_git_root", lambda start: sandbox), \
+                    _patched(gr, "_resolve_scope", lambda *a, **k: {"kind": "test"}), \
+                    _patched(gr, "_collect_diff",
+                             lambda *a, **k: ("diff --git a/x.py b/x.py\n+x = 1\n", ["x.py"])), \
+                    _patched(gr, "_invoke_schema", ignored_invoke):
+                rc = gr.main(["--out", out])
+            kept = signal.getsignal(sig) is signal.SIG_IGN
+            try:
+                mode = _read_json(out).get("mode")
+            except (OSError, ValueError) as exc:
+                mode = "읽지 못함: %r" % exc
+            yield (None if rc == 0 and sent == [True] and mode == "reviewed" and kept else
+                   "물려받은 %s 무시를 덮었다(nohup 실행이 끊긴다): exit %s · 신호를 보낼 때 무시 상태 %r · --out mode %r · "
+                   "끝난 뒤 무시 유지 %s (기대 0 · [True] · reviewed · True)" % (name, rc, sent, mode, kept))
+        finally:
+            signal.signal(sig, host if host is not None else signal.SIG_DFL)
+            _rmtree_sandbox(sandbox, sandbox)
 
 
 def _check_restore_skips_foreign_handler(gr):
@@ -1256,6 +1477,7 @@ def _check_restore_skips_foreign_handler(gr):
         yield _Skip("Windows 신호 흉내 생략")
         return
     real_signal = gr.signal.signal
+    runner_term = _sigterm_to_default()
     before = signal.getsignal(signal.SIGTERM)
 
     def foreign(sig, handler):
@@ -1271,6 +1493,226 @@ def _check_restore_skips_foreign_handler(gr):
         yield "이전 처리기가 None 일 때 restore() 가 TypeError 로 죽었다: %r" % (exc,)
     finally:
         signal.signal(signal.SIGTERM, before)
+        _sigterm_restore(runner_term)
+
+
+def _check_mark_recorded_order(gr):
+    """결과를 남겼다는 표시(`recorded`)를 응답 표시를 끄기 **전에** 켠다 — 그 사이의 신호가 남긴 판정을 덮지 않는다(1.11.2).
+
+    ⛔ [1.11.2 3회차 상태 렌즈 low] 처음엔 응답 표시를 먼저 꺼서, 두 대입 사이에 온 SIGTERM 이 비수행 갈래로 가 `--out` 의
+      판정을 `interrupted` 로 덮었다. 실제 신호가 들어올 틈은 몇 바이트코드라 맞출 수 없다 — 첫 대입 직후에 신호를 흉내 낸다.
+    """
+    sandbox = tempfile.mkdtemp(prefix="gr_test_markrec_")
+    try:
+        out = os.path.join(sandbox, "o.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump({"mode": "reviewed", "exit_code": 0}, f)
+        order = []
+
+        class _SignalBetween(dict):
+            # 결과 표시(`recorded`) · 응답 표시(`response`) 가운데 먼저 오는 대입 직후(다른 하나 전)에 SIGTERM 이 온 것처럼 올린다.
+            #   dict(...) 생성은 이것을 거치지 않는다.
+            # [1.11.2 6회차] 사본 실패(`copy_failed`)는 그 둘보다 먼저 담는다 — 결과 표시가 켜진 순간 중단 안내가 사본 실패를 함께
+            #   알려야 한다(처음엔 첫 대입 직후에 올려, `copy_failed` 를 먼저 담자 결과 표시 전의 신호를 흉내 냈다).
+            def __setitem__(self, key, value):
+                dict.__setitem__(self, key, value)
+                order.append(key)
+                if key in ("recorded", "response") and [k for k in order if k in ("recorded", "response")] == [key]:
+                    raise gr._Interrupted(signal.SIGTERM)
+
+        ctx = _SignalBetween(out=out, model="m", response="응답 원문", recorded=None, tmpdir=None)
+        buf = io.StringIO()
+        rc = None
+        try:
+            gr._mark_recorded(ctx, out, copy_failed=True)
+        except gr._Interrupted as exc:
+            with contextlib.redirect_stdout(buf):
+                rc = gr._record_interrupt(ctx, exc.signum)
+        said = buf.getvalue()
+        mode = _read_json(out).get("mode")
+        yield (None if order == ["recorded_mode", "copy_failed", "recorded"] and rc == 128 + int(signal.SIGTERM)
+               and mode == "reviewed"
+               and "결과를 이미 남겼다" in said and gr._COPY_FAILED_NOTE in said
+               and "리뷰가 수행되지 않았다" not in said else
+               "두 대입 사이의 SIGTERM: 대입 순서 %r · rc %r · --out %r (기대: copy_failed · recorded 먼저 · %d · reviewed — "
+               "덮지 않는다 · 사본 실패 안내): %s" % (order, rc, mode, 128 + int(signal.SIGTERM), said[-200:]))
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+def _check_interrupt_records_before_print(gr):
+    """응답 전 중단은 `--out` 을 **먼저** 쓰고 화면 출력은 그 뒤에 한다 — 출력이 죽어도 `interrupted` 와 신호 종료 코드를
+    남긴다(1.11.2).
+
+    ⛔ [1.11.2 11회차 상태 렌즈 low] 처음엔 출력이 먼저였다. 터미널을 닫아 온 SIGHUP 처럼 stdout 이 죽은 중단이면 첫 출력의
+      OSError(EIO)가 `_record_interrupt` 를 빠져나가 `--out` 이 `in_progress` 로 남고 종료 코드는 1 이었다. 진짜 터미널을 닫을
+      수는 없으니 화면 출력(`_safe_print`)이 EIO 로 터지는 것을 흉내 낸다.
+    """
+    sig = getattr(signal, "SIGHUP", signal.SIGTERM)
+    want = 128 + int(sig)
+    sandbox = tempfile.mkdtemp(prefix="gr_test_intprint_")
+
+    def dead(*_a, **_k):
+        raise OSError(errno.EIO, "Input/output error")
+    try:
+        for label, with_out in (("--out", True), ("--out 없음", False)):
+            out = os.path.join(sandbox, "o.json")
+            if with_out:
+                with io.open(out, "w", encoding="utf-8") as fh:
+                    json.dump({"mode": "in_progress"}, fh)
+            ctx = {"out": out if with_out else None, "model": "m", "response": None, "recorded": None, "tmpdir": None}
+            rc = exc = None
+            with _patched(gr, "_safe_print", dead):
+                try:
+                    rc = gr._record_interrupt(ctx, sig)
+                except Exception as e:      # noqa: BLE001 — 빠져나가면 그것이 결함이다
+                    exc = e
+            mode = _read_json(out).get("mode") if with_out else None
+            yield (None if exc is None and rc == want and mode == ("interrupted" if with_out else None) else
+                   "출력이 죽은 중단 [%s]: rc %r · 예외 %r · --out %r (기대 %d · 예외 없음 · %s)"
+                   % (label, rc, exc, mode, want, "interrupted" if with_out else "쓰지 않음"))
+        # [1.11.2 13회차 적대적 렌즈 low] 결과를 **남긴 뒤**의 중단 · 내부 오류 안내(`_say_after_recorded`)도 출력이 계속 죽어 있으면
+        #   삼킨다. 처음엔 이 갈래를 지나는 시험이 없어, 그 함수의 `except Exception` 을 `except UnicodeError` 로 좁혀도 스위트가
+        #   초록이었다(26.12.01 컨테이너 실측). 좁히면 결과를 남긴 뒤 터미널이 닫힌 실행이 129 대신 1 로 끝난다.
+        out = os.path.join(sandbox, "kept.json")
+        with io.open(out, "w", encoding="utf-8") as fh:
+            json.dump({"_meta": {"mode": "reviewed", "exit_code": 0}}, fh)
+        ctx = {"out": out, "model": "m", "response": None, "recorded": out, "tmpdir": None,
+               "copy_failed": True, "recorded_mode": "reviewed"}
+        rc = exc = None
+        with _patched(gr, "_safe_print", dead):
+            try:
+                rc = gr._record_interrupt(ctx, sig)
+            except Exception as e:      # noqa: BLE001 — 빠져나가면 그것이 결함이다
+                exc = e
+        mode = (_read_json(out).get("_meta") or {}).get("mode")
+        yield (None if exc is None and rc == want and mode == "reviewed" else
+               "출력이 죽은 중단 [결과를 남긴 뒤]: rc %r · 예외 %r · --out %r (기대 %d · 예외 없음 · reviewed 그대로)"
+               % (rc, exc, mode, want))
+        exc = None
+        err = io.StringIO()
+        with _patched(gr, "_safe_print", dead), contextlib.redirect_stderr(err):
+            try:
+                try:
+                    raise RuntimeError("테스트: 결과를 남긴 뒤 내부 오류")
+                except RuntimeError as boom:
+                    gr._say_after_recorded(out, boom, None, True, "reviewed")
+            except Exception as e:      # noqa: BLE001 — 빠져나가면 그것이 결함이다
+                exc = e
+        yield (None if exc is None and "RuntimeError" in err.getvalue() else
+               "출력이 죽은 내부 오류 안내 [결과를 남긴 뒤]: 예외 %r (기대 없음) · traceback %r" % (exc, err.getvalue()[-160:]))
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+# 진입점(`_run`)으로 리뷰를 돌리다 agy 자리에서 자기에게 신호를 보낸다 — 출력이 죽은 채 중단 갈래를 지나 끝나는 실제 프로세스.
+_CHILD_DEAD_OUTPUT_RUN = r'''
+import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("gemini_review", sys.argv[1])
+gr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gr)
+sandbox, out, how = sys.argv[2], sys.argv[3], sys.argv[4]
+sig = getattr(signal, "SIGHUP", signal.SIGTERM)
+# [1.11.2 32회차] 물려받은 무시에는 처리기를 달지 않는다 — 러너를 nohup 으로 돌려도 이 자식이 신호를 받게 기본으로 되돌린다.
+signal.signal(sig, signal.SIG_DFL)
+
+def fake_invoke(agy, model, args, root_, schema_path, prompt):
+    if how == "error":
+        # [1.11.2 13회차] 응답 전 내부 오류 — traceback 을 표준 오류로 찍는 갈래다.
+        raise RuntimeError("테스트: 응답 전 내부 오류")
+    os.kill(os.getpid(), sig)
+    raise AssertionError("신호가 닿지 않았다")
+
+gr._find_agy = lambda *a, **k: "agy"
+gr._resolve_scope = lambda *a, **k: {"kind": "test"}
+gr._git_root = lambda start: sandbox
+gr._collect_diff = lambda *a, **k: ("diff --git a/x.py b/x.py\n+x = 1\n", ["x.py"])
+gr._invoke_schema = fake_invoke
+sys.exit(gr._run(["--out", out]))
+'''
+
+
+def _check_exit_code_survives_dead_output(gr):
+    """출력이 죽은 채(닫힌 파이프 · 닫힌 터미널) 끝나도 실제 프로세스의 종료 코드가 표의 코드 그대로다(1.11.2 12회차 배선 렌즈
+    질문 · 사용자 결정 26.12.01).
+
+    ⛔ 11회차의 `_check_interrupt_records_before_print` 는 함수가 돌려준 값만 봤다. 함수 안에서 출력 실패를 잡아도, 버퍼에 남은
+      내용을 인터프리터가 종료할 때 다시 쓰다 실패하면 종료 코드가 120 으로 바뀐다(26.12.01 실측: `/dev/full` 로 보낸
+      `sys.exit(129)` 가 120). 그래서 여기서는 진입점(`__main__` · `_run`)을 지나는 자식 프로세스의 종료 코드를 잰다.
+    출력은 읽는 쪽을 닫은 파이프로 죽인다(쓰면 BrokenPipeError — Python 은 SIGPIPE 를 무시한다). 중단 시나리오는 파괴형 변이
+    (「중단 정리가 임시 폴더의 조부모를 지움」) 아래에서도 돌므로 임시 폴더를 `_nested_tmp` 로 가둔다.
+    [1.11.2 13회차 테스트 · 배선 렌즈 low] 처음엔 stdout 의 닫힌 파이프(EPIPE)만 봐, `_detach_dead_output` 의 비우기 실패 처리를
+      `except BrokenPipeError` 로 좁히거나 돌 대상에서 stderr 를 빼도 초록이었다(26.12.01 컨테이너 실측: 좁힌 판은
+      `--version > /dev/full` 이 120, stderr 를 뺀 판은 출력이 모두 죽은 내부 오류가 120). 리눅스의 `/dev/full`(ENOSPC — EIO 처럼
+      BrokenPipeError 가 아니다)과, 표준 오류까지 닫힌 채 traceback 을 찍는 내부 오류를 더한다.
+    [13회차 호환성 렌즈 low] 자식 환경에서 `PYTHONUNBUFFERED` 를 지운다 — 켜져 있으면 첫 출력에서 곧바로 BrokenPipeError 가 나
+      `main` 의 내부 오류 갈래(1)로 가므로, 재려는 "종료 때 비우기 실패" 경로를 지나지 않는다(실측: `--version` 이 1).
+    [13회차 보안 렌즈 질문 · 사용자 결정 26.12.01] 가둠 · 환경은 **경우마다 새로** 만든다 — 한 경우의 (변이된) 정리가 TMPDIR 을
+      지우면 다음 자식의 tempfile 이 /tmp 로 물러난다(26.11.22 사고 경로). 카나리도 경우마다 본다.
+    """
+    del gr
+    if os.name == "nt":
+        yield _Skip("Windows 의 파이프는 닫힌 쪽 쓰기가 다르게 실패한다 — POSIX 에서 본다")
+        return
+    sig = getattr(signal, "SIGHUP", signal.SIGTERM)
+    target = os.path.abspath(_TARGET)
+    full = "/dev/full" if sys.platform.startswith("linux") and os.path.exists("/dev/full") else None
+    sandbox = tempfile.mkdtemp(prefix="gr_test_deadout_")
+    try:
+        # (이름, 인자를 만드는 함수(경우 폴더, --out 경로), 기대 코드, stdout("pipe" · "full"), stderr 도 죽이나, 기대 --out mode)
+        cases = [("--version", lambda d, o: [target, "--version"], 0, "pipe", False, None),
+                 ("준비 거부(git 저장소 아님)", lambda d, o: [target, "--staged", "--lens"], 2, "pipe", False, None),
+                 ("중단(%s)" % ("SIGHUP" if sig != signal.SIGTERM else "SIGTERM"),
+                  lambda d, o: ["-c", _CHILD_DEAD_OUTPUT_RUN, target, d, o, "signal"], 128 + sig, "pipe", False,
+                  "interrupted"),
+                 ("내부 오류(표준 출력 · 오류 모두 닫힘)",
+                  lambda d, o: ["-c", _CHILD_DEAD_OUTPUT_RUN, target, d, o, "error"], 1, "pipe", True, "internal_error")]
+        if full:
+            cases.insert(1, ("--version · /dev/full", lambda d, o: [target, "--version"], 0, "full", False, None))
+        for n, (label, make, want, kind, err_dead, want_mode) in enumerate(cases):
+            case = os.path.join(sandbox, "case%d" % n)
+            tmp, escaped = _nested_tmp(case)
+            env = dict(_state_env(case), TMPDIR=tmp, TEMP=tmp, TMP=tmp, GIT_CEILING_DIRECTORIES=case)
+            env.pop("PYTHONIOENCODING", None)
+            env.pop("PYTHONUNBUFFERED", None)
+            bare = os.path.join(case, "not-a-repo")
+            os.makedirs(bare)
+            out = os.path.join(case, "out.json")
+            closers = []
+            if kind == "full":
+                stdout = os.open(full, os.O_WRONLY)
+                closers.append(stdout)
+            else:
+                r, stdout = os.pipe()
+                os.close(r)
+                closers.append(stdout)
+            if err_dead:
+                r, stderr = os.pipe()
+                os.close(r)
+                closers.append(stderr)
+            else:
+                stderr = subprocess.PIPE
+            try:
+                proc = subprocess.run([sys.executable] + make(case, out), cwd=bare, env=env, stdout=stdout, stderr=stderr,
+                                      timeout=60, check=False)
+            finally:
+                for fd in closers:
+                    os.close(fd)
+            err = (proc.stderr or b"").decode("utf-8", "replace")
+            yield (None if proc.returncode == want else
+                   "출력이 죽은 채 끝난 실행의 종료 코드가 바뀌었다 [%s]: exit %d (기대 %d) · %r"
+                   % (label, proc.returncode, want, err[-300:]))
+            if want_mode:
+                try:
+                    mode = _read_json(out).get("mode")
+                except (OSError, ValueError) as exc:
+                    mode = "읽지 못함: %r" % exc
+                yield (None if mode == want_mode else
+                       "출력이 죽은 실행의 --out 이 %s 가 아니다 [%s]: %r" % (want_mode, label, mode))
+            yield (None if not escaped() else
+                   "출력이 죽은 실행이 임시 폴더 밖을 지웠다(카나리 사라짐) [%s]: %r" % (label, escaped()))
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
 
 
 def _check_argparse_exit_is_not_interrupted(gr):
@@ -1706,7 +2148,8 @@ def _check_subprocess_use_is_contained(gr):
 
 _README = os.path.join(_ROOT, "README.md")
 _FLASH_MODEL_ARG = re.compile(r"--model[ =]+\S*flash", re.I)
-_EXIT_ROW = re.compile(r"^\|\s*`?(\d+)`?(?:\s*·\s*`?(\d+)`?)?\s*\|", re.M)
+# [1.11.2 11회차] 한 행에 코드가 셋까지 온다(130 · 143 · 129).
+_EXIT_ROW = re.compile(r"^\|\s*`?(\d+)`?(?:\s*·\s*`?(\d+)`?)?(?:\s*·\s*`?(\d+)`?)?\s*\|", re.M)
 
 
 def _read_text(path):
@@ -1755,7 +2198,7 @@ def _check_exit_code_tables_agree(gr):
     readme, skill = codes(_README), codes(_SKILL_MD)
     epilog = set()
     for ln in gr._exit_code_epilog().splitlines():
-        m = re.match(r"^\s+(\d+)(?:\s*·\s*(\d+))?\s", ln)
+        m = re.match(r"^\s+(\d+)(?:\s*·\s*(\d+))?(?:\s*·\s*(\d+))?\s", ln)
         if m:
             epilog.update(int(g) for g in m.groups() if g)
     yield (None if epilog == skill else
@@ -1768,6 +2211,13 @@ def _check_exit_code_tables_agree(gr):
            "스크립트 docstring 의 종료 코드(%s) 와 SKILL.md 표(%s) 가 다르다"
            % (sorted(docstring), sorted(skill)))
     required = {0, 1, 2, 3, 4, 5, 6, 8, 130, 143}
+    # [1.11.2 11회차 일반 렌즈 low] 처리하는 신호의 종료 코드(128 + POSIX 번호)도 표에 있어야 한다 — SIGHUP 129 가 빠져
+    #   "표에 없는 코드는 통과가 아니다" 로 남긴 판정을 리뷰 안 됨으로 읽었다. Windows 에 없는 신호도 표에는 적는다.
+    posix = {"SIGINT": 2, "SIGTERM": 15, "SIGHUP": 1}
+    unknown = [n for n in gr._HANDLED_SIGNALS if n not in posix]
+    yield (None if not unknown else
+           "처리하는 신호 %r 의 종료 코드를 이 검사가 모른다 — 종료 코드 표와 이 검사에 더한다" % unknown)
+    required |= set(128 + posix[n] for n in gr._HANDLED_SIGNALS if n in posix)
     required |= set(v for k, v in vars(gr).items() if k.startswith("EXIT_") and isinstance(v, int))
     required |= set(gr._MODE_EXIT.values())
     yield (None if readme == skill else
@@ -3108,7 +3558,11 @@ def _check_result_retention(gr):
                 fh.write("{}")
             os.utime(os.path.join(results, name), (mtime, mtime))
         with _quiet(), _patched(os, "environ", env):
-            # 결과를 쓰는 경로가 정리를 부른다 — 함수만 있고 아무도 부르지 않는 것을 막는다.
+            # 결과를 쓰는 함수가 기본값(sweep=True)이면 정리를 부른다 — 무엇을 지우고 무엇을 남기는지(보존 기한 · 결과 파일 이름)를 본다.
+            #   ⚠ [1.11.2 17회차 테스트 · 배선 렌즈 low · 사용자 결정 26.12.02] 지금 실행 코드는 이 기본값 갈래를 부르지 않는다 — `finish` 는
+            #   sweep=False 로 쓰고 응답 표시를 끈 뒤 직접 정리하고, `_record_failure` 는 정리하지 않는다(16회차). 실제 정리 호출은
+            #   `_check_lens_followups` 의 「보존 기한 정리 표지 [대조: 정상 판정]」 · 「판정 뒤 정리 도중 SIGTERM」 이 지킨다. 여기서는 함수의
+            #   기본값 계약만 본다.
             written = gr._write_out(None, {"_meta": {"mode": "check"}})
             left = sorted(os.listdir(results))
             buf = io.StringIO()
@@ -3122,7 +3576,7 @@ def _check_result_retention(gr):
         want_left = {"gemini_review_recent_1.json", "quota-state.json", "notes.json",
                      os.path.basename(written or "")}
         yield (None if written and set(left) == want_left else
-               "결과를 쓸 때 보존 기한이 지난 결과만 지우지 않았다: 남은 것 %r (기대 %r)"
+               "결과를 쓰는 함수가 기본값(sweep=True)에서 보존 기한이 지난 결과만 지우지 않았다: 남은 것 %r (기대 %r)"
                % (left, sorted(want_left)))
         yield (None if "일이 지난 결과를 지운다" in long_note and "일이 지난 결과를 지운다" not in short_note else
                "--stats 가 보존 기한보다 긴 기간을 요청받고도 알리지 않는다(또는 늘 알린다)")
@@ -3142,7 +3596,12 @@ def _check_result_retention(gr):
             gr.main(["--stats", "--since", "2w"])
         yield (None if "읽지 못해" in buf.getvalue() else
                "--since 를 읽지 못했는데(2w) 알리지 않고 14일로 집계했다: %s" % buf.getvalue()[:200])
-        # [1.10.2 대체 리뷰 1회차 배선 렌즈 low] `--out` 을 주는 실행은 사본을 남길 때만 정리한다 — 그 자리를 고정한다.
+        # [1.10.2 대체 리뷰 1회차 배선 렌즈 low] 사본을 남기는 함수가 기본값(sweep=True)으로 정리한다 — 함수의 기본값 계약이다.
+        #   ⚠ [1.11.2 2회차 배선 렌즈 low] `finish` 는 이제 sweep=False 로 쓰고 응답 표시를 끈 뒤 직접 정리한다. 그 자리(`--out` 갈래
+        #   포함)는 `_check_lens_followups` 의 「판정 뒤 정리 도중 SIGTERM [--out]」 이 고정한다 — 정리를 부르지 않으면 143 이 아니다.
+        #   ⚠ [1.11.2 17회차 테스트 · 배선 렌즈 low · 사용자 결정 26.12.02] `_record_failure` 도 16회차부터 sweep=False 다(신호를 무시하는
+        #   구간에서 결과 폴더를 훑지 않는다 — `boom_sweep` 시나리오). 그래서 지금 이 기본값 갈래를 부르는 실행 코드는 없다. 처음엔
+        #   "`_record_failure` 가 쓰는 자리다" 라고 적어, 이 주석을 믿고 정리를 되살리면 16회차 문제가 돌아왔다.
         stale = os.path.join(results, "gemini_review_old_3.json")
         with io.open(stale, "w", encoding="utf-8") as fh:
             fh.write("{}")
@@ -3150,7 +3609,8 @@ def _check_result_retention(gr):
         with _quiet(), _patched(os, "environ", env):
             copied = gr._copy_to_result_dir({"_meta": {"mode": "check"}})
         yield (None if copied and not os.path.exists(stale) else
-               "사본을 남길 때 보존 기한이 지난 결과를 지우지 않았다(--out 만 쓰는 실행은 정리되지 않는다)")
+               "사본을 남기는 함수가 기본값(sweep=True)에서 보존 기한이 지난 결과를 지우지 않았다(함수 계약 — 실행 코드의 정리는 "
+               "finish 가 직접 한다)")
         if os.name != "nt":
             # 믿을 수 없는 결과 폴더(링크)는 건드리지 않는다.
             elsewhere = os.path.join(sandbox, "elsewhere")
@@ -3388,11 +3848,1357 @@ import importlib.util, sys
 spec = importlib.util.spec_from_file_location("mutation_check", sys.argv[1])
 mc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mc)
-mc._run_suite = lambda root, iso: (0, "")          # 스위트는 돌리지 않는다 — 출력 경로만 본다
+mc._run_suite = lambda root, iso, hook=None: (0, "")   # 스위트는 돌리지 않는다 — 출력 경로만 본다
+mc._isolation_problem = lambda: None                   # 스위트를 돌리지 않으므로 격리 확인도 건너뛴다
+mc._hook_alive = lambda iso, hook: True                # 감사 훅 자기 점검은 따로 시험한다(_check_mutation_hook_reaches_suite)
 mc._MUTATIONS = [("없는 원문", mc._G, [("이 문자열은 대상 파일에 없다", "x")], None),
                  ("지금 판 CHANGELOG 절", "CHANGELOG.md", mc._current_version_heading, None)]
-sys.exit(mc.main())
+mc._DESTRUCTIVE = frozenset()                          # 가짜 목록에는 파괴형이 없다(이름 확인이 막지 않게)
+sys.exit(mc.main([]))
 '''
+
+
+_MUTATION_REFUSE_PROBE = r'''
+import importlib.util, sys, tempfile
+spec = importlib.util.spec_from_file_location("mutation_check", sys.argv[1])
+mc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mc)
+called = []
+mc._run_suite = lambda *a, **k: called.append(a) or (0, "")
+mc._isolation_problem = lambda: "시험용 거부"
+rc = mc.main([])
+print("RC=%d CALLED=%d" % (rc, len(called)))
+'''
+
+
+def _check_mutation_check_requires_isolation(gr):
+    """변이 검사는 이 저장소의 변이 검사 컨테이너 안에서만 돈다 — 밖이면 아무것도 만들지 않고 exit 2(1.11.2).
+
+    ⛔ [26.11.22 사고] 파괴형 변이를 호스트에서 돌려 홈 폴더와 sshfs 로 붙은 원격 마운트 폴더가 지워졌다.
+      가둠(깊이 · 카나리)은 테스트 코드 안의 약속이라 두 번 뚫렸다 — 이제 시작 전에 격리를 확인한다.
+    ⛔ [1.11.2 1회차 렌즈] 아무 컨테이너 표지(`/.dockerenv`)나 `GITHUB_ACTIONS=true` 로는 허락하지 않는다 — 홈을 붙인
+      컨테이너 · self-hosted 러너도 통과했다. 마운트 정보를 읽지 못해도 거부한다.
+    """
+    del gr
+    mc = _load_module(os.path.join(_HERE, "mutation_check.py"))
+    sandbox = tempfile.mkdtemp(prefix="gr_test_isolation_")
+    try:
+        clean = os.path.join(sandbox, "mountinfo-clean")
+        sshfs = os.path.join(sandbox, "mountinfo-sshfs")
+        with io.open(clean, "w", encoding="utf-8") as fh:
+            fh.write("36 25 0:32 / / rw - overlay overlay rw\n")
+        with io.open(sshfs, "w", encoding="utf-8") as fh:
+            fh.write("36 25 0:32 / / rw - overlay overlay rw\n"
+                     "90 36 0:51 / /home/u/mnt/srv rw - fuse.sshfs srv:/cron rw\n")
+        ours = lambda p: p == mc._SANDBOX_MARK
+        docker = lambda p: p == "/.dockerenv"
+        nothing = lambda p: False
+        hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+        rows = [
+            ("호스트(컨테이너 아님)", mc._isolation_problem({}, nothing, clean), True),
+            ("이 저장소의 변이 검사 컨테이너", mc._isolation_problem({}, ours, clean), False),
+            ("/.dockerenv 만 있는 컨테이너", mc._isolation_problem({}, docker, clean), True),
+            ("podman 표지만 있는 컨테이너", mc._isolation_problem({}, lambda p: p == "/run/.containerenv", clean), True),
+            ("GitHub Actions 환경 변수만", mc._isolation_problem(hosted, nothing, clean), True),
+            ("self-hosted 러너", mc._isolation_problem(dict(hosted, RUNNER_ENVIRONMENT="self-hosted"), docker, clean),
+             True),
+            ("컨테이너인데 sshfs 가 보임", mc._isolation_problem({}, ours, sshfs), True),
+            ("마운트 정보를 읽지 못함", mc._isolation_problem({}, ours, os.path.join(sandbox, "no-mountinfo")), True),
+        ]
+        for label, problem, refuse in rows:
+            yield (None if bool(problem) == refuse else
+                   "격리 확인 [%s]: %r (기대 %s)" % (label, problem, "거부" if refuse else "허락"))
+        # [1.11.2 6회차 테스트 렌즈 low] `main` 이 실제로 부르는 꼴(인자 없음)과 표지 값 — 위 표는 모두 주입해서, 기본 인자나 표지
+        #   경로가 어디에나 있는 값으로 바뀌어도 초록이었다(그러면 sshfs 가 없는 PC 에서 파괴형 변이가 호스트에서 돈다).
+        import inspect
+        params = inspect.signature(mc._isolation_problem).parameters
+        yield (None if params["exists"].default is os.path.exists
+               and params["mountinfo"].default == "/proc/self/mountinfo" else
+               "격리 확인의 기본 인자가 바뀌었다: exists %r · mountinfo %r"
+               % (params["exists"].default, params["mountinfo"].default))
+        saved_mark = mc._SANDBOX_MARK
+        try:
+            mc._SANDBOX_MARK = os.path.join(sandbox, "no-such-mark")
+            got = mc._isolation_problem()
+        finally:
+            mc._SANDBOX_MARK = saved_mark
+        yield (None if got and "컨테이너 안이 아니다" in got else
+               "격리 확인 [인자 없이 · 표지 없음]: %r (기대 거부)" % (got,))
+        # [1.11.2 8회차 보안 · 적대적 렌즈 low] 변이된 스위트를 띄우는 `_run_suite` 도 격리 확인과 감사 훅을 본다 — 보조 스크립트로
+        #   이 함수를 직접 불러도 거부된다. 처음엔 `main()` 에만 있었다. 시험 사본에는 스위트 파일이 없어, 가드가 죽어도 띄운 python 이
+        #   파일을 못 찾고 곧 끝난다.
+        noroot = os.path.join(sandbox, "noroot")
+        os.makedirs(noroot)
+        saved_mark = mc._SANDBOX_MARK
+        try:
+            mc._SANDBOX_MARK = os.path.join(sandbox, "no-such-mark")
+            try:
+                refused = "띄웠다: %r" % (mc._run_suite(noroot, sandbox, ("x", "y", sandbox)),)
+            except RuntimeError as exc:
+                refused = str(exc)
+        finally:
+            mc._SANDBOX_MARK = saved_mark
+        yield (None if "돌리지 않는다" in refused else
+               "변이를 띄우는 함수(_run_suite)가 격리 밖에서 스위트를 띄웠다: %s" % refused)
+        if hasattr(sys, "addaudithook"):
+            real_problem = mc._isolation_problem
+            mc._isolation_problem = lambda: None
+            try:
+                try:
+                    nohook = "띄웠다: %r" % (mc._run_suite(noroot, sandbox, None),)
+                except RuntimeError as exc:
+                    nohook = str(exc)
+            finally:
+                mc._isolation_problem = real_problem
+            yield (None if "감사 훅 없이" in nohook else
+                   "변이를 띄우는 함수(_run_suite)가 감사 훅 없이 스위트를 띄웠다: %s" % nohook)
+            # [1.11.2 12회차 적대적 렌즈 low] hook 인자가 있어도 훅 폴더에 sitecustomize.py 가 없으면 훅이 실리지 않는다 — 처음엔
+            #   `hook is None` 만 봐, 빈 폴더를 넘긴 보조 스크립트가 훅 없이 변이된 스위트를 띄웠다.
+            hollow = os.path.join(sandbox, "hollow-hook")
+            os.makedirs(hollow)
+            mc._isolation_problem = lambda: None
+            try:
+                try:
+                    hollowed = "띄웠다: %r" % (mc._run_suite(noroot, sandbox, (hollow, os.path.join(hollow, "x.log"),
+                                                                              sandbox)),)
+                except RuntimeError as exc:
+                    hollowed = str(exc)
+            finally:
+                mc._isolation_problem = real_problem
+            yield (None if "sitecustomize.py 가 없다" in hollowed else
+                   "변이를 띄우는 함수(_run_suite)가 훅이 실리지 않는 폴더(sitecustomize.py 없음)로 스위트를 띄웠다: %s"
+                   % hollowed)
+            # [1.11.2 24회차 적대적 렌즈 질문 · 사용자 결정 26.12.06] 기록 경로 · 허락 폴더가 비어도 훅이 조용히 꺼진다 — 거부한다.
+            sited = os.path.join(sandbox, "sited-hook")
+            os.makedirs(sited)
+            with io.open(os.path.join(sited, "sitecustomize.py"), "w", encoding="utf-8") as fh:
+                fh.write("")
+            emptied = []
+            mc._isolation_problem = lambda: None
+            try:
+                for hook_ in ((sited, "", sandbox), (sited, os.path.join(sited, "x.log"), "")):
+                    try:
+                        emptied.append("띄웠다: %r" % (mc._run_suite(noroot, sandbox, hook_),))
+                    except RuntimeError as exc:
+                        emptied.append(str(exc))
+            finally:
+                mc._isolation_problem = real_problem
+            yield (None if len(emptied) == 2 and all("비었다" in e for e in emptied) else
+                   "변이를 띄우는 함수(_run_suite)가 기록 경로 · 허락 폴더가 빈 훅으로 스위트를 띄웠다: %r" % emptied)
+        dockerfile = _read_text(os.path.join(_HERE, "mutation.Dockerfile"))
+        marks = re.findall(r"^RUN echo .*> (/\S+)\s*$", dockerfile, re.M)
+        yield (None if marks == [mc._SANDBOX_MARK] else
+               "변이 검사 컨테이너가 심는 표지(%r)와 격리 확인이 보는 표지(%r)가 다르다" % (marks, mc._SANDBOX_MARK))
+        # ⛔ [1.11.2 1회차 호환성 · 적대적 · 일반 렌즈] 자식의 한국어 출력을 UTF-8 로 읽으려면 자식도 UTF-8 로 써야 한다 —
+        #   Windows 의 파이프 출력은 ANSI 코드 페이지(GitHub 러너는 cp1252)라 '?' 로 바뀌어 거짓 실패가 났다.
+        env = dict(os.environ, TMPDIR=sandbox, TEMP=sandbox, TMP=sandbox, PYTHONIOENCODING="utf-8")
+        proc = subprocess.run([sys.executable, "-c", _MUTATION_REFUSE_PROBE, os.path.join(_HERE, "mutation_check.py")],
+                              env=env, capture_output=True, timeout=60, check=False)
+        out = proc.stdout.decode("utf-8", "replace")
+        made = [n for n in os.listdir(sandbox) if n.startswith("gr_mutation_")]
+        yield (None if "RC=2 CALLED=0" in out and "돌리지 않는다: 시험용 거부" in out and not made else
+               "격리 밖에서 변이 검사가 멈추지 않았다(스위트 호출 · 임시 폴더 %r): %r" % (made, out[-300:]))
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+_MUTATION_STOP_PROBE = r'''
+import importlib.util, io, os, sys, tempfile
+spec = importlib.util.spec_from_file_location("mutation_check", sys.argv[1])
+mc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mc)
+target, mode = sys.argv[1], sys.argv[2]
+calls = []
+hooks = []
+def fake_suite(root, iso, hook=None):
+    calls.append(root)
+    hooks.append(hook)
+    if len(calls) == 1:
+        if mode == "control":                 # 대조군에서 격리가 뚫린 것처럼 만든다(격리 폴더 안의 파일만 건드린다)
+            os.remove(os.path.join(iso, "CANARY"))
+        return 0, ""                          # 대조군은 초록
+    if len(calls) == 2:                       # 첫 변이에서 격리가 뚫린 것처럼 만든다(격리 폴더 안의 파일만 건드린다)
+        if mode == "canary":
+            os.remove(os.path.join(iso, "CANARY"))
+        elif mode == "blocked" and hook:
+            with io.open(hook[1], "a", encoding="utf-8") as fh:
+                fh.write("shutil.rmtree\t/home/someone\t1\n")
+        elif mode == "hookgone" and hook:     # Python 밖의 삭제(rm · git clean)로 감사 훅 파일이 사라진 것처럼 만든다
+            os.remove(os.path.join(hook[0], "sitecustomize.py"))
+    return 1, "✗ 기대한 실패 문구\n"
+# [1.11.2 2회차 적대적 렌즈 low] 실제 목록에서 파괴형 이름이 변이 목록과 맞는지 — 어긋나면 3.7 에서 그 변이를 건너뛰지 못한다.
+REAL_UNKNOWN = sorted(mc._DESTRUCTIVE - set(m[0] for m in mc._MUTATIONS))
+mc._run_suite = fake_suite
+mc._isolation_problem = lambda: None
+# 감사 훅 자기 점검은 따로 시험한다(_check_mutation_hook_reaches_suite) — 여기서는 결과만 정한다.
+mc._hook_alive = lambda iso, hook: mode != "deadhook"
+# [1.11.2 11회차 상태 렌즈 질문 · 사용자 결정 26.11.30] main 의 fresh_copy 는 mc._REPO 를 통째로 복사한다 — 이 probe 는 스위트를
+#   가짜로 돌리므로 판 문자열(gemini_review.py)과 CHANGELOG 만 있는 최소 트리로 바꾼다. 처음엔 작업 트리 전체를 probe 마다
+#   대조군 + 변이 수만큼(스위트 한 번에 약 18번) 복사했고, 변이 검사는 변이마다 스위트를 돌려 그 시간이 변이 수만큼 곱해졌다.
+mini = tempfile.mkdtemp(prefix="gr_probe_repo_")
+os.makedirs(os.path.dirname(os.path.join(mini, mc._G)))
+with io.open(os.path.join(mini, mc._G), "w", encoding="utf-8") as fh:
+    fh.write('__version__ = "9.9.9"\n')
+with io.open(os.path.join(mini, "CHANGELOG.md"), "w", encoding="utf-8") as fh:
+    fh.write("# 변경 기록\n\n## 9.9.9\n\n- 시험\n")
+mc._REPO = mini
+heading = mc._current_version_heading
+argv = []
+destructive = (sorted(mc._DESTRUCTIVE)[0], "CHANGELOG.md", heading, "기대한 실패")
+if mode in ("nohook", "nohook_only"):
+    # ⚠ [1.11.2 1회차 호환성 · 테스트 · 배선 렌즈] 3.7 에는 이 속성이 없다 — 조건 없이 del 하면 AttributeError 로 죽었다.
+    if hasattr(sys, "addaudithook"):
+        del sys.addaudithook
+    mc._MUTATIONS = [destructive, ("보통", "CHANGELOG.md", heading, "기대한 실패")]
+    if mode == "nohook_only":
+        argv = ["--only", destructive[0]]
+else:
+    mc._MUTATIONS = [("첫째", "CHANGELOG.md", heading, "기대한 실패"),
+                     ("둘째", "CHANGELOG.md", heading, "기대한 실패"),
+                     ("셋째", "CHANGELOG.md", heading, "기대한 실패")]
+    mc._DESTRUCTIVE = frozenset()             # 가짜 목록에는 파괴형이 없다(이름 확인이 막지 않게)
+    if mode == "only":
+        argv = ["--only", "둘째"]
+    elif mode == "only_many":                 # [1.11.2 13회차 테스트 렌즈 low] --only 를 여러 번
+        argv = ["--only", "첫째", "--only", "셋째"]
+    elif mode == "only_missing":
+        argv = ["--only", "없는 이름"]
+    elif mode == "unknown_destructive":
+        mc._DESTRUCTIVE = frozenset(["목록에 없는 파괴형"])
+    elif mode.startswith("shard="):           # [1.11.2 8회차] --shard K/N
+        argv = ["--shard", mode[len("shard="):]]
+    elif mode == "shard_empty":               # [1.11.2 9회차] 고른 변이 하나를 두 조각으로 — 둘째 조각은 빈다
+        argv = ["--only", "둘째", "--shard", "2/2"]
+    elif mode.startswith("argv:"):            # [1.11.2 10회차] 모르는 인자 · 등호 꼴 · 값 없는 --shard/--only
+        argv = {"typo": ["--onyl", "둘째"], "eq": ["--shard=2/2"], "bare_shard": ["--shard"],
+                "bare_only": ["--only"]}[mode[len("argv:"):]]
+    elif mode == "sysargv":                   # [1.11.2 31회차] 인자를 넘기지 않으면 명령행(sys.argv)을 읽는다
+        sys.argv = [target, "--onyl", "둘째"]
+        argv = None
+if mode == "dunder_main":
+    # [1.11.2 31회차 테스트 렌즈 low] 파일 끝 `if __name__ == "__main__":` 블록만 떼어 가짜 스위트를 건 이 모듈 안에서 실행한다 —
+    #   스크립트를 직접 돌리면 그 줄이 바뀐 변이에서 진짜 변이 검사가 중첩해 돈다.
+    with io.open(target, encoding="utf-8") as fh:
+        src = fh.read()
+    at = src.find('\nif __name__ == "__main__":\n')
+    sys.argv = [target, "--onyl", "둘째"]
+    mc.__dict__["__name__"] = "__main__"
+    rc = -1
+    try:
+        if at >= 0:
+            exec(compile(src[at + 1:], target, "exec"), mc.__dict__)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else -1
+else:
+    rc = mc.main(argv)
+inside = [h for h in hooks if h and os.path.abspath(h[0]).startswith(os.path.abspath(h[2]) + os.sep)]
+# [1.11.2 3회차 테스트 · 적대적 렌즈] 감사 훅을 넘기지 않은 스위트 호출 수(대조군 포함) — 훅이 있는 Python 이면 0 이어야 한다.
+print("RC=%d CALLS=%d HOOK_INSIDE=%d HOOK_NONE=%d REAL_UNKNOWN=%r"
+      % (rc, len(calls), len(inside), sum(1 for h in hooks if not h), REAL_UNKNOWN))
+'''
+
+
+def _check_mutation_check_stops_on_escape(gr):
+    """격리가 뚫리면(카나리 사라짐 · 감사 훅이 막음) 그 자리에서 멈추고, 감사 훅이 없으면 파괴형 변이를 건너뛴다(1.11.2).
+
+    ⛔ [26.11.22 사고] 카나리가 사라진 것을 보고도 같은 파괴형 변이를 다시 돌려 홈이 지워졌다. 이 스크립트도 예전에는
+      카나리를 다시 심고 **다음 변이로 넘어갔다.**
+    """
+    del gr
+    sandbox = tempfile.mkdtemp(prefix="gr_test_mutstop_")
+    try:
+        # ⛔ [1.11.2 1회차 호환성 · 적대적 · 일반 렌즈] 자식이 UTF-8 로 쓰게 한다 — Windows 파이프는 ANSI 코드 페이지다.
+        env = dict(os.environ, TMPDIR=sandbox, TEMP=sandbox, TMP=sandbox, PYTHONIOENCODING="utf-8")
+        target = os.path.join(_HERE, "mutation_check.py")
+        hook_ok = hasattr(sys, "addaudithook")
+
+        def probe(mode):
+            proc = subprocess.run([sys.executable, "-c", _MUTATION_STOP_PROBE, target, mode], env=env,
+                                  capture_output=True, timeout=120, check=False)
+            return proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")[-300:]
+
+        for mode, label in (("canary", "카나리 사라짐"), ("blocked", "감사 훅이 막음")):
+            if mode == "blocked" and not hook_ok:
+                yield _Skip("이 Python 에 감사 훅이 없다 — 막은 기록 경로는 볼 수 없다")
+                continue
+            out = probe(mode)
+            yield (None if "RC=1 CALLS=2" in out and "여기서 멈춘다" in out and "다시 돌려 확인하지 말고" in out else
+                   "격리가 뚫렸는데[%s] 멈추지 않았다(대조군 + 첫 변이 = 2번만 돌아야 한다): %r" % (label, out[-400:]))
+            if hook_ok:
+                # [1.11.2 1회차 보안 렌즈 low] 감사 훅 폴더가 삭제를 허락하는 폴더 안에 있으면 허락된 삭제로 훅이 꺼진다.
+                yield (None if "HOOK_INSIDE=0" in out else
+                       "감사 훅 폴더가 삭제를 허락하는 폴더 안에 있다: %r" % out[-200:])
+                # [1.11.2 3회차 테스트 · 적대적 렌즈] 대조군을 포함한 모든 스위트 호출이 감사 훅을 넘긴다 — 처음엔 대조군 호출이
+                #   훅을 잃어도(`_run_suite(root, iso)`) 아무 검사도 보지 않았다.
+                yield (None if "HOOK_NONE=0" in out else
+                       "감사 훅 없이 돈 스위트 호출이 있다(대조군 포함 — HOOK_NONE=0 이어야 한다): %r" % out[-200:])
+            if mode == "canary":
+                # [1.11.2 2회차 적대적 렌즈 low] 실제 `_DESTRUCTIVE` 이름이 모두 변이 목록에 있다.
+                yield (None if "REAL_UNKNOWN=[]" in out else
+                       "파괴형 변이 이름(_DESTRUCTIVE)이 변이 목록에 없다 — 감사 훅이 없는 Python 에서 건너뛰지 못한다: %r"
+                       % out[-200:])
+        if hook_ok:
+            # [1.11.2 2회차 테스트 렌즈 low] 감사 훅 파일이 사라져도(Python 밖의 삭제) 뚫린 것으로 보고 멈춘다.
+            out = probe("hookgone")
+            yield (None if "RC=1 CALLS=2" in out and "감사 훅(sitecustomize.py)" in out else
+                   "감사 훅 파일이 사라졌는데 멈추지 않았다(대조군 + 첫 변이 = 2번만 돌아야 한다): %r" % out[-400:])
+        out = probe("unknown_destructive")
+        yield (None if "RC=2 CALLS=0" in out and "변이 목록에 없다" in out else
+               "파괴형 이름이 변이 목록에 없는데 돌렸다(스위트를 돌리지 않고 exit 2): %r" % out[-400:])
+        # [1.11.2 1회차 테스트 렌즈 low] 대조군(변이 없음)에서 뚫려도 그 자리에서 멈춘다 — 첫 변이를 돌리지 않는다.
+        out = probe("control")
+        yield (None if "RC=1 CALLS=1" in out and "대조군에서 격리가 뚫렸다" in out else
+               "대조군에서 격리가 뚫렸는데 멈추지 않았다(대조군 1번만 돌아야 한다): %r" % out[-400:])
+        if hook_ok:
+            # [1.11.2 1회차 테스트 · 배선 · 적대적 렌즈] 감사 훅이 스위트 환경에 실리지 않으면 대조군도 돌리지 않는다.
+            out = probe("deadhook")
+            yield (None if "RC=1 CALLS=0" in out and "감사 훅이 스위트 환경에 실리지 않는다" in out else
+                   "감사 훅이 실리지 않았는데 멈추지 않았다(스위트를 한 번도 돌리지 않아야 한다): %r" % out[-400:])
+        out = probe("nohook")
+        yield (None if "RC=0 CALLS=2" in out and "건너뜀(이 Python 에 감사 훅이 없다" in out else
+               "감사 훅이 없는데 파괴형 변이를 돌렸다(대조군 + 보통 변이 = 2번만 돌아야 한다): %r" % out[-400:])
+        # [1.11.2 1회차 배선 · 적대적 렌즈 질문] 검증한 변이가 0개면 통과가 아니다.
+        out = probe("nohook_only")
+        yield (None if "RC=2 CALLS=1" in out and "검증한 변이가 없다" in out else
+               "검증한 변이가 없는데 통과로 끝났다(exit 2 여야 한다): %r" % out[-400:])
+        # [1.11.2 1회차 테스트 · 배선 렌즈 low] --only 는 고른 변이만 돌리고, 없는 이름은 아무것도 돌리지 않고 거부한다.
+        out = probe("only")
+        ran = [ln.split()[1] for ln in out.splitlines() if ln.startswith("RED ")]
+        yield (None if "RC=0 CALLS=2" in out and ran == ["둘째"] else
+               "--only 로 고른 변이만 돌지 않았다(대조군 + 둘째): 돈 변이 %r · %r" % (ran, out[-300:]))
+        # [1.11.2 13회차 테스트 렌즈 low] --only 를 여러 번 주면 고른 것이 모두 돈다 — 처음엔 한 번만 시험해, 이름 목록에 더하는 대신
+        #   덮어써도(`names = [...]`) 초록이었다. 그러면 `--only A --only B` 에서 A 가 조용히 빠진 채 0 으로 끝난다.
+        out = probe("only_many")
+        ran = [ln.split()[1] for ln in out.splitlines() if ln.startswith("RED ")]
+        yield (None if "RC=0 CALLS=3" in out and ran == ["첫째", "셋째"] else
+               "--only 를 여러 번 준 변이가 모두 돌지 않았다(대조군 + 첫째 · 셋째): 돈 변이 %r · %r" % (ran, out[-300:]))
+        out = probe("only_missing")
+        yield (None if "RC=2 CALLS=0" in out and "찾지 못한 변이" in out else
+               "없는 --only 이름을 거부하지 않았다(스위트를 돌리지 않고 exit 2): %r" % out[-300:])
+        # [1.11.2 8회차 상태 · 호환성 · 테스트 · 일반 · 적대적 렌즈 medium] --shard K/N 은 변이를 번호로 나눈 K 번째 조각만 돌리고
+        #   (대조군은 먼저), 조각을 모두 합치면 전부다 — CI 가 조각마다 작업을 띄운다. 잘못된 값은 아무것도 돌리지 않고 거부한다.
+        out1, out2 = probe("shard=1/2"), probe("shard=2/2")
+        ran1 = [ln.split()[1] for ln in out1.splitlines() if ln.startswith("RED ")]
+        ran2 = [ln.split()[1] for ln in out2.splitlines() if ln.startswith("RED ")]
+        yield (None if "RC=0 CALLS=3" in out1 and ran1 == ["첫째", "셋째"] and "RC=0 CALLS=2" in out2 and ran2 == ["둘째"] else
+               "--shard 로 고른 조각만 돌지 않았다(1/2 = 첫째 · 셋째, 2/2 = 둘째): %r / %r · %r / %r"
+               % (ran1, ran2, out1[-200:], out2[-200:]))
+        for bad in ("3/2", "0/2", "\u00b2/2", "2"):
+            out = probe("shard=" + bad)
+            yield (None if "RC=2 CALLS=0" in out and "--shard 는 K/N 꼴" in out else
+                   "잘못된 --shard 를 거부하지 않았다(스위트를 돌리지 않고 exit 2) [%s]: %r" % (bad, out[-300:]))
+        # [1.11.2 9회차 일반 렌즈 low] 빈 조각은 대조군 전에 제 원인('이 조각에 변이가 없다')으로 2 다 — 처음엔 대조군을 다 돌린 뒤
+        #   '0개 모두 건너뜀'(감사 훅이 없는 Python 의 문구)으로 끝났다.
+        out = probe("shard_empty")
+        yield (None if "RC=2 CALLS=0" in out and "조각 2/2 에 변이가 없다" in out and "건너뜀" not in out else
+               "빈 조각을 대조군 전에 제 원인으로 거르지 않았다(스위트를 돌리지 않고 exit 2): %r" % out[-300:])
+        # [1.11.2 10회차 테스트 렌즈 low] 모르는 인자 · 등호 꼴(`--shard=2/2`) · 값 없는 --shard/--only 도 아무것도 돌리지 않고
+        #   거부한다. 처음엔 시험이 모두 `--shard <값>` 꼴이라 거부 갈래(else)에 닿지 않아, 그 갈래가 인자를 건너뛰어도 초록이었다
+        #   — 오타 하나로 변이 약 300개를 몇 시간 동안 다 돌린다.
+        for bad in ("typo", "eq", "bare_shard", "bare_only"):
+            out = probe("argv:" + bad)
+            yield (None if "RC=2 CALLS=0" in out and "모르는 인자" in out else
+                   "모르는 인자를 거부하지 않았다(스위트를 돌리지 않고 exit 2) [%s]: %r" % (bad, out[-300:]))
+        # [1.11.2 31회차 테스트 렌즈 low · 사용자 결정 26.12.08] 명령행으로 돌릴 때도 같은 인자를 읽는다 — 위 시험은 모두 main(argv) 로
+        #   인자를 직접 넘겨, main 이 sys.argv 를 읽는 갈래와 파일 끝의 `sys.exit(main())` 이 인자를 버려도 초록이었다(CI 조각마다
+        #   변이 전부를 돌리다 상한에 끊기고, 로컬의 --only 는 조용히 무시돼 전체를 돈다).
+        for mode, label in (("sysargv", "main() 이 sys.argv 를 읽음"), ("dunder_main", "파일 끝 __main__ 블록")):
+            out = probe(mode)
+            yield (None if "RC=2 CALLS=0" in out and "모르는 인자: --onyl" in out else
+                   "명령행 인자를 읽지 않는다[%s] — 모르는 인자(--onyl)를 스위트를 돌리지 않고 2 로 거부해야 한다: %r"
+                   % (label, out[-300:]))
+        left = [n for n in os.listdir(sandbox) if n.startswith("gr_mutation_")]
+        yield None if not left else "변이 검사가 임시 폴더를 남겼다: %r" % left
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+_AUDIT_CHILD = r'''
+import os, shutil, sys
+inside, outside = sys.argv[1], sys.argv[2]
+def attempt(label, fn):
+    try:
+        fn()
+        print(label + "=done")
+    except PermissionError as exc:
+        print(label + "=blocked" + (" msg" if "격리 폴더 밖" in str(exc) else ""))
+    except OSError as exc:
+        # 훅이 허락한 뒤 커널이 거절한 경우(비지 않은 폴더의 rmdir 등) — 막은 것이 아니다.
+        print(label + "=error " + exc.__class__.__name__)
+attempt("rmtree_outside", lambda: shutil.rmtree(outside, True))
+attempt("rmtree_parent", lambda: shutil.rmtree(os.path.dirname(inside), True))
+attempt("remove_outside", lambda: os.remove(os.path.join(outside, "keep.txt")))
+attempt("rename_out", lambda: os.rename(os.path.join(inside, "move.txt"), os.path.join(outside, "moved.txt")))
+# [1.11.2 3회차 적대적 렌즈 low] 안의 링크를 거친 `..` — 커널은 링크를 따라간 실제 위치에서 `..` 를 푼다. 처음엔 훅이 `..` 를
+#   글자 그대로 접어 `안/outside/…` 로 보고 허락했다(밖의 파일이 지워진다). 마지막 이름이 `..` 인 rmdir 은 실제로 샌드박스
+#   폴더(비지 않음)를 가리킨다 — 훅이 허락하면 커널이 거절해 error 로 찍힌다. ⚠ 링크를 지우는 시도(unlink_link)보다 먼저 한다.
+attempt("remove_via_link_dotdot", lambda: os.remove(os.path.join(inside, "link", "..", "outside", "keep3.txt")))
+attempt("rename_via_link_dotdot", lambda: os.rename(os.path.join(inside, "link", "..", "outside", "keep4.txt"),
+                                                    os.path.join(inside, "moved4.txt")))
+attempt("rmdir_link_dotdot", lambda: os.rmdir(os.path.join(inside, "link", "..")))
+# [1.11.2 7회차 테스트 렌즈 low] 링크를 거치지 않는 끝의 `..` — 위 경우는 링크가 밖을 가리켜, 끝 이름 `..` 를 푸는 갈래가 없어도
+#   막혔다. 갈래가 없으면 `안/..` 가 안으로 판정돼 허락되고(커널이 비지 않은 폴더라 거절 — error), 있으면 부모로 풀려 막힌다.
+attempt("rmdir_root_dotdot", lambda: os.rmdir(os.path.join(inside, "..")))
+attempt("unlink_link", lambda: os.remove(os.path.join(inside, "link")))
+attempt("rmtree_inside", lambda: shutil.rmtree(os.path.join(inside, "sub")))
+# 상대 경로 — dir_fd 없이 부르면 감사 이벤트에 -1(음수)이 온다(1.11.2 컨테이너 대조군에서 잡힌 오판)
+os.chdir(inside)
+attempt("remove_relative", lambda: os.remove("rel.txt"))
+attempt("rename_relative", lambda: os.rename("ren.txt", "ren2.txt"))
+attempt("remove_relative_outside", lambda: os.remove(os.path.join("..", "..", "outside", "keep2.txt")))
+# 스스로 새로 만든 파일은 밖이어도 지울 수 있다 — TMPDIR 이 사라지면 tempfile 이 /tmp 에 시험 파일을 만들었다 지운다
+def self_created():
+    p = os.path.join(outside, "mine.tmp")
+    os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    os.remove(p)
+attempt("remove_self_created", self_created)
+def tmp_fallback():
+    import tempfile
+    os.environ["TMPDIR"] = os.path.join(inside, "gone")
+    os.environ.pop("TEMP", None)
+    os.environ.pop("TMP", None)
+    tempfile.tempdir = None
+    tempfile.gettempdir()
+attempt("tempfile_fallback", tmp_fallback)
+# 스스로 만든 임시 파일을 밖의 이름으로 바꿔 덮는 원자적 쓰기는 허락한다(쓰기는 막지 않는다)
+def atomic_write():
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=outside)
+    os.close(fd)
+    os.replace(tmp, os.path.join(outside, "state.json"))
+attempt("atomic_write_outside", atomic_write)
+# [1.11.2 1회차 보안 · 적대적 렌즈 low] 감사 이벤트는 열기 전에 온다 — 원래 있던 파일을 O_EXCL 로 만들다 실패해도 "스스로
+#   만든 파일" 이 아니다(잠금 파일 관용구: 실패 → 낡은 잠금으로 보고 삭제).
+def excl_existing():
+    p = os.path.join(outside, "lock")
+    try:
+        os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
+    os.remove(p)
+attempt("remove_excl_existing", excl_existing)
+# 원래 있던 파일을 원자적으로 덮어쓴 것은 허락하지만, 그 뒤의 삭제는 막는다(덮어쓴 파일은 스스로 만든 파일이 아니다).
+def replace_then_remove():
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=outside)
+    os.close(fd)
+    os.replace(tmp, os.path.join(outside, "existing.json"))
+    os.remove(os.path.join(outside, "existing.json"))
+attempt("remove_replaced_existing", replace_then_remove)
+'''
+
+
+def _check_mutation_audit_hook_blocks_outside(gr):
+    """변이 검사가 심는 감사 훅은 격리 폴더 **밖**을 지우거나 옮기지 못하게 막고 기록한다(1.11.2).
+
+    지우려는 대상은 모두 이 검사가 만든 임시 폴더 안에 있다 — 훅이 죽어 있어도 그 폴더만 지워진다.
+    안의 삭제 · 안에 있는 심볼릭 링크(밖을 가리켜도) 삭제는 허락한다.
+    """
+    del gr
+    if not hasattr(sys, "addaudithook"):
+        yield _Skip("이 Python 에 감사 훅(sys.addaudithook)이 없다")
+        return
+    if not sys.platform.startswith("linux"):
+        # [1.11.2 1회차 호환성 렌즈 low] 훅은 dir_fd 를 /proc/self/fd 로 푼다(리눅스 전용). macOS 의 rmtree 는 fd 기반 삭제를 써
+        #   안의 삭제까지 막았다고 판정했다. 변이 검사는 리눅스 컨테이너 안에서만 돈다.
+        yield _Skip("리눅스가 아니다 — 감사 훅은 /proc/self/fd 에 기대고, 변이 검사는 리눅스 컨테이너 안에서만 돈다")
+        return
+    mc = _load_module(os.path.join(_HERE, "mutation_check.py"))
+    sandbox = tempfile.mkdtemp(prefix="gr_test_audit_")
+    try:
+        inside = os.path.join(sandbox, "allowed", "work")
+        outside = os.path.join(sandbox, "outside")
+        os.makedirs(os.path.join(inside, "sub"))
+        os.makedirs(outside)
+        for p in (os.path.join(outside, "keep.txt"), os.path.join(outside, "keep2.txt"),
+                  os.path.join(outside, "keep3.txt"), os.path.join(outside, "keep4.txt"),
+                  os.path.join(outside, "lock"), os.path.join(outside, "existing.json"),
+                  os.path.join(inside, "move.txt"), os.path.join(inside, "sub", "x.txt"),
+                  os.path.join(inside, "rel.txt"), os.path.join(inside, "ren.txt")):
+            with io.open(p, "w", encoding="utf-8") as fh:
+                fh.write("x")
+        os.symlink(outside, os.path.join(inside, "link"))
+        folder, log = mc._write_audit_hook(os.path.join(sandbox, "hook"))
+        env = dict(os.environ, PYTHONPATH=folder, GR_DELETE_ROOTS=inside, GR_DELETE_LOG=log)
+        proc = subprocess.run([sys.executable, "-c", _AUDIT_CHILD, inside, outside], env=env,
+                              capture_output=True, timeout=60, check=False)
+        out = proc.stdout.decode("utf-8", "replace")
+        want = ["rmtree_outside=blocked msg", "rmtree_parent=blocked msg", "remove_outside=blocked msg",
+                "rename_out=blocked msg", "unlink_link=done", "rmtree_inside=done",
+                "remove_via_link_dotdot=blocked msg", "rename_via_link_dotdot=blocked msg",
+                "rmdir_link_dotdot=blocked msg", "rmdir_root_dotdot=blocked msg", "remove_relative=done", "rename_relative=done", "remove_relative_outside=blocked msg",
+                "remove_self_created=done", "tempfile_fallback=done", "atomic_write_outside=done",
+                "remove_excl_existing=blocked msg", "remove_replaced_existing=blocked msg"]
+        yield (None if all(w in out.splitlines() for w in want) else
+               "감사 훅 판정이 기대와 다르다: %r (stderr %r)" % (out, proc.stderr.decode("utf-8", "replace")[-300:]))
+        yield (None if os.path.isfile(os.path.join(outside, "keep.txt")) and os.path.isfile(os.path.join(outside, "keep2.txt"))
+               and os.path.isfile(os.path.join(outside, "keep3.txt")) and os.path.isfile(os.path.join(outside, "keep4.txt"))
+               and not os.path.exists(os.path.join(inside, "moved4.txt"))
+               and os.path.isfile(os.path.join(outside, "lock")) and os.path.isfile(os.path.join(outside, "existing.json"))
+               and os.path.isfile(os.path.join(inside, "move.txt"))
+               and not os.path.exists(os.path.join(inside, "sub")) and not os.path.lexists(os.path.join(inside, "link"))
+               and not os.path.exists(os.path.join(inside, "rel.txt")) and os.path.isfile(os.path.join(inside, "ren2.txt"))
+               and os.path.isfile(os.path.join(outside, "state.json")) and os.path.isdir(outside) else
+               "감사 훅이 밖을 지키지 못했거나 안을 막았다: %r" % sorted(os.listdir(sandbox)))
+        logged = mc._blocked(log)
+        yield (None if len(logged) == 11 and all(l.split("\t")[0] in ("shutil.rmtree", "os.remove", "os.rename", "os.rmdir")
+                                                 for l in logged) else
+               "감사 훅 기록이 기대(막은 11건)와 다르다: %r" % logged)
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+def _check_mutation_hook_reaches_suite(gr):
+    """변이 검사가 스위트에 넘기는 환경(`_suite_env`)으로 띄운 자식 Python 에 감사 훅이 **실제로 실린다**(1.11.2).
+
+    ⛔ [1.11.2 1회차 테스트 · 배선 · 적대적 렌즈 medium] 다른 검사는 모두 `_run_suite` 를 가짜로 바꾸고, 감사 훅 검사는
+      환경을 손으로 만든다. 그래서 스위트 환경 구성이 끊겨도 모두 초록이었고, 훅은 환경이 비면 조용히 꺼진다.
+      `_hook_alive` 는 변이 검사가 대조군 전에 부르는 자기 점검이다 — 훅이 없으면 거짓이어야 한다.
+    """
+    del gr
+    if not hasattr(sys, "addaudithook"):
+        yield _Skip("이 Python 에 감사 훅(sys.addaudithook)이 없다")
+        return
+    if not sys.platform.startswith("linux"):
+        yield _Skip("리눅스가 아니다 — 변이 검사는 리눅스 컨테이너 안에서만 돈다")
+        return
+    mc = _load_module(os.path.join(_HERE, "mutation_check.py"))
+    sandbox = tempfile.mkdtemp(prefix="gr_test_hookenv_")
+    try:
+        allowed = os.path.join(sandbox, "base")
+        iso = os.path.join(allowed, "iso")
+        os.makedirs(iso)
+        folder, log = mc._write_audit_hook(os.path.join(sandbox, "audit"))
+        yield (None if mc._hook_alive(iso, (folder, log, allowed)) else
+               "감사 훅이 스위트 환경에 실리지 않는다(_suite_env 로 띄운 자식이 밖의 삭제를 막지 않았다)")
+        yield (None if not mc._blocked(log) else "자기 점검이 변이의 막은 기록에 섞였다: %r" % mc._blocked(log))
+        # ⛔ [1.11.2 3회차 테스트 렌즈 medium] 실제 스위트 실행(`_run_suite`)도 그 환경으로 띄운다. 다른 검사는 모두 `_run_suite` 를
+        #   가짜로 바꾸고 자기 점검은 `_suite_env` 를 직접 불러, `_run_suite` 가 hook 을 빠뜨려도(`_suite_env(iso)`) 초록이었다 —
+        #   컨테이너 안의 대조군 · 변이가 감사 훅 없이 돌고 "막은 기록 없음" 이 이상 없음으로 읽힌다. 가짜 스위트는 허락 폴더 밖의
+        #   **없는** 경로를 rmdir 해 본다(훅이 없어도 아무것도 지워지지 않는다).
+        root = os.path.join(sandbox, "root")
+        os.makedirs(os.path.join(root, "tests"))
+        target = os.path.join(sandbox, "nowhere", "x")
+        with io.open(os.path.join(root, "tests", "test_gemini_review.py"), "w", encoding="utf-8") as fh:
+            fh.write("import os\ntry:\n    os.rmdir(%r)\n    print('NOT_BLOCKED')\nexcept PermissionError:\n"
+                     "    print('BLOCKED')\nexcept OSError as exc:\n    print('NOT_BLOCKED ' + exc.__class__.__name__)\n"
+                     % target)
+        # [1.11.2 8회차] `_run_suite` 는 격리 확인도 스스로 한다 — 이 시험은 호스트(표지 파일 없음)에서도 돌므로 바꿔 끼운다.
+        mc._isolation_problem = lambda: None
+        rc, out = mc._run_suite(root, iso, (folder, log, allowed))
+        logged = mc._blocked(log)
+        # 훅은 폴더 쪽만 실제 경로로 풀어 적는다 — 같은 방식으로 비교한다(`_hook_alive` 와 같다).
+        want = os.path.join(os.path.realpath(os.path.dirname(target)), os.path.basename(target))
+        yield (None if out.split()[:1] == ["BLOCKED"] and any(want in line for line in logged) else
+               "실제 스위트 실행(_run_suite)에 감사 훅이 실리지 않는다: rc %r · 출력 %r · 기록 %r" % (rc, out[-200:], logged))
+        empty = os.path.join(sandbox, "empty")
+        os.makedirs(empty)
+        yield (None if not mc._hook_alive(iso, (empty, os.path.join(empty, "blocked.log"), allowed)) else
+               "감사 훅이 없는 폴더인데 자기 점검이 살아 있다고 답했다(죽은 훅을 알아보지 못한다)")
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+def _check_ci_mutation_shards(gr):
+    """CI 변이 작업은 변이를 조각내 돌린다 — 조각 목록이 1..N 을 빠짐없이 덮고, 작업이 `--shard ${{ matrix.shard }}/N` 을
+    넘기며, 작업 상한을 플랫폼 상한(6시간)보다 짧게 명시한다(1.11.2 8회차 상태 · 호환성 · 테스트 · 일반 · 적대적 렌즈 medium).
+
+    처음엔 작업 하나가 변이 전부를 돌렸다 — 개발 PC 실측(변이 하나 약 85초 × 약 300개)으로 6시간을 넘어, 요약 없이 끊길 공산이 컸다.
+    조각 수와 N 이 어긋나면 빠진 조각의 변이는 CI 에서 한 번도 돌지 않는다(초록인 채로).
+    """
+    del gr
+    text = _read_text(os.path.join(_ROOT, ".github", "workflows", "tests.yml"))
+    job = text.split("\n  mutation:\n", 1)[1] if "\n  mutation:\n" in text else ""
+    m = re.search(r"^ +shard: \[([0-9, ]+)\] *$", job, re.M)
+    shards = [int(x) for x in m.group(1).split(",")] if m else []
+    runs = re.findall(r"run: sh tests/run_mutation_container\.sh --shard \$\{\{ matrix\.shard \}\}/([0-9]+) *$", job, re.M)
+    n = int(runs[0]) if len(runs) == 1 else 0
+    yield (None if n and shards == list(range(1, n + 1)) else
+           "CI 변이 작업의 조각 목록(%r)이 --shard 의 N(%r)과 맞지 않는다 — 빠진 조각의 변이는 CI 에서 돌지 않는다" % (shards, runs))
+    tm = re.search(r"^    timeout-minutes: ([0-9]+) *$", job, re.M)
+    yield (None if tm and int(tm.group(1)) < 360 else
+           "CI 변이 작업에 작업 상한(timeout-minutes < 360)이 없다: %r" % (tm.group(1) if tm else None))
+    yield (None if re.search(r"^concurrency:\n(?:  .*\n)*?  cancel-in-progress: true *$", text, re.M) else
+           "CI 에 앞선 실행을 취소하는 concurrency(cancel-in-progress)가 없다")
+    # [1.11.2 12회차 상태 렌즈 low · 사용자 결정 26.12.01] 그룹 식을 이벤트마다 평가해 본다. 두 포크의 같은 이름 브랜치 PR 과 태그
+    #   푸시는 서로 다른 그룹이어야 한다(아니면 서로를 취소한다). GitHub 식은 여기서 실행할 수 없어, 워크플로가 쓰는(썼던) 꼴
+    #   (&& · || · == · format · 점 접근)만 파이썬 식으로 옮긴다 — 평가하는 것은 이 저장소의 워크플로 파일이다.
+    gm = re.search(r"^concurrency:\n(?:  .*\n)*?  group: (.+?) *$", text, re.M)
+
+    def ns(**kw):
+        return types.SimpleNamespace(**kw)
+
+    def group_for(event, ref, head_ref="", head_repo=None):
+        pr = ns(head=ns(repo=ns(full_name=head_repo))) if event == "pull_request" else None
+        gh = ns(workflow="tests", ref=ref, event_name=event, head_ref=head_ref, repository="me/gr",
+                event=ns(pull_request=pr))
+
+        def one(m):
+            py = m.group(1).replace("&&", " and ").replace("||", " or ")
+            py = re.sub(r"\bformat\(", "_fmt(", py)
+            return str(eval(py, {"__builtins__": {}}, {"github": gh, "_fmt": lambda s, *a: s.format(*a)}))  # noqa: S307
+
+        try:
+            return re.sub(r"\$\{\{(.*?)\}\}", one, gm.group(1)) if gm else None
+        except Exception as exc:         # noqa: BLE001 — 옮기지 못한 꼴이면 그 사실을 알린다
+            return "평가 실패: %r" % exc
+
+    # [1.11.2 13회차 일반 · 상태 · 적대적 렌즈 질문 · 사용자 결정 26.12.01] push 는 main · 릴리스 태그에서만 돈다 — 모든 브랜치에서
+    #   돌면 같은 저장소 PR 브랜치의 push 마다 push · pull_request 두 실행이 생긴다(한 그룹이면 하나가 큐 순서대로 취소되고, 두
+    #   그룹이면 변이 조각이 두 벌 돈다). 그래서 그룹은 ref 하나로 갈리고, 12회차의 "같은 저장소 PR = 브랜치 push" 식은 뺐다.
+    on = re.search(r"^on:\n((?:  .*\n)+)", text, re.M)
+    yield (None if on and on.group(1) == '  push:\n    branches: [main]\n    tags: ["v*"]\n  pull_request:\n' else
+           "CI push 트리거가 main · 태그로 좁혀지지 않았다(기능 브랜치는 PR 로만 돈다): %r" % (on.group(1) if on else None))
+    pr5 = group_for("pull_request", "refs/pull/5/merge", "feat", "me/gr")
+    pr6 = group_for("pull_request", "refs/pull/6/merge", "feat2", "me/gr")
+    fork_a = group_for("pull_request", "refs/pull/7/merge", "patch-1", "alice/gr")
+    fork_b = group_for("pull_request", "refs/pull/8/merge", "patch-1", "bob/gr")
+    fork_main = group_for("pull_request", "refs/pull/9/merge", "main", "carol/gr")
+    push_main, push_tag = group_for("push", "refs/heads/main"), group_for("push", "refs/tags/v1.11.2")
+    groups = (pr5, pr6, fork_a, fork_b, fork_main, push_main, push_tag)
+    yield (None if all(groups) and len(set(groups)) == len(groups)
+           and group_for("pull_request", "refs/pull/5/merge", "feat", "me/gr") == pr5
+           and not any("평가 실패" in (g or "") for g in groups) else
+           "CI concurrency 그룹이 어긋난다(PR 마다 · 포크의 같은 이름 브랜치끼리 · main · 태그는 따로): PR %r %r · 포크 %r %r %r · "
+           "main %r · 태그 %r" % groups)
+    # [1.11.2 9회차 보안 렌즈 질문] 변이 작업의 checkout 은 토큰을 .git/config 에 남기지 않는다 — 컨테이너가 .git 째 /src 로 붙인다.
+    yield (None if re.search(r"^      - uses: actions/checkout@v4\n(?:        .*\n)*?          persist-credentials: false *$",
+                             job, re.M) else
+           "CI 변이 작업의 checkout 이 persist-credentials: false 가 아니다 — 변이된 코드가 .git/config 의 토큰을 읽을 수 있다")
+    # [1.11.2 15회차 보안 렌즈 질문 · 사용자 결정 26.12.02] 스위트 작업도 같다 — PR 코드의 테스트가 러너에서 바로 돌고, 스위트는 git
+    #   자격 증명이 필요 없다.
+    suite_job = text.split("\n  suite:\n", 1)[1].split("\n  mutation:\n", 1)[0] if "\n  suite:\n" in text else ""
+    yield (None if re.search(r"^      - uses: actions/checkout@v4\n(?:        .*\n)*?          persist-credentials: false *$",
+                             suite_job, re.M) else
+           "CI 스위트 작업의 checkout 이 persist-credentials: false 가 아니다 — PR 의 테스트 코드가 .git/config 의 토큰을 읽을 수 있다")
+
+
+def _check_mutation_container_script(gr):
+    """변이 검사 컨테이너 스크립트의 두 가드 — 컨테이너에 라벨을 붙이고 정리 방법을 적는다, 저장소가 붙었는지 복사 전에 본다
+    (1.11.2 8회차 상태 · 호환성 렌즈 low). 여기서는 글귀와 순서(모양)만 본다.
+    [12회차 배선 렌즈 질문] 스크립트를 실제로 돌려 보는 것은 `_check_mutation_container_passes_args` 다 — 가짜 docker 로 라벨 ·
+    격리 플래그 · 인자 전달 · 실패 갈래를 실제 인자로 본다. 여기 남은 것은 정리 방법이 주석에 적혀 있는지와 확인 순서다."""
+    del gr
+    text = _read_text(os.path.join(_HERE, "run_mutation_container.sh"))
+    run = text[text.index("exec docker run"):] if "exec docker run" in text else ""
+    # [1.11.2 15회차 상태 렌즈 low · 질문 · 사용자 결정 26.12.02] 라벨 값은 실행마다 다르고(정리 명령이 다른 실행을 멈추지 않는다),
+    #   한 호스트에서 한 번에 하나만 돌린다고 적는다.
+    yield (None if '--label "gr-mutation=$run_id"' in run.split("\n", 1)[0] and "docker ps --filter label=gr-mutation" in text
+           and "한 번에 하나만" in text else
+           "변이 검사 컨테이너에 라벨(--label \"gr-mutation=$run_id\")이 없거나 남은 컨테이너를 찾는 방법 · 한 번에 하나만 돌린다는 "
+           "안내가 적혀 있지 않다 — docker CLI 가 SIGKILL 로 죽으면 이름 없는 컨테이너가 몇 시간 남는다")
+    i_src, i_tar = run.find("if [ ! -f /src/tests/mutation_check.py ]; then"), run.find("tar -C /src")
+    yield (None if 0 <= i_src < i_tar else
+           "컨테이너 스크립트가 저장소가 붙었는지(/src) 복사 전에 보지 않는다 — 빈 /src 면 원인 없이 python 오류로 끝난다")
+
+
+# 가짜 docker — `docker run` 의 인자를 JSON 으로 남기고, 나머지(info · image inspect)는 성공으로 답한다.
+# [1.11.2 11회차] 모든 호출의 첫 인자를 GR_FAKE_DOCKER_CALLS 에 한 줄씩 더한다 — 가짜가 실제로 불렸는지 시험이 먼저 본다.
+_FAKE_DOCKER = r'''
+import io, json, os, sys
+with io.open(os.environ["GR_FAKE_DOCKER_CALLS"], "a", encoding="utf-8") as fh:
+    fh.write((sys.argv[1] if sys.argv[1:] else "") + "\n")
+if sys.argv[1:2] == ["run"]:
+    with io.open(os.environ["GR_FAKE_DOCKER_LOG"], "w", encoding="utf-8") as fh:
+        json.dump(sys.argv[1:], fh)
+# [1.11.2 12회차] `build` 의 인자와, 마지막 인자가 `-` 면 표준 입력(Dockerfile)을 남긴다 — 빌드 컨텍스트를 보내지 않는지 본다.
+if sys.argv[1:2] == ["build"] and os.environ.get("GR_FAKE_DOCKER_BUILD_LOG"):
+    with io.open(os.environ["GR_FAKE_DOCKER_BUILD_LOG"], "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv[1:],
+                   "stdin": sys.stdin.read() if sys.argv[-1] == "-" else None}, fh)
+# GR_FAKE_DOCKER_FAIL: 1 로 끝낼 하위 명령(공백으로 나눈다 — info · image · build). 데몬 · 이미지 빌드 실패를 흉내 낸다.
+# [1.11.2 20회차] GR_FAKE_DOCKER_BUILT: 빌드가 이미지를 적재하면 만드는 표지 파일 — 있으면 `image inspect` 가 성공한다(만든 뒤
+#   다시 보는 확인). FAIL 의 `noload` 는 buildx docker-container 빌더처럼 빌드는 0 인데 이미지를 적재하지 않는다.
+fail = os.environ.get("GR_FAKE_DOCKER_FAIL", "").split()
+built = os.environ.get("GR_FAKE_DOCKER_BUILT")
+if sys.argv[1:2] == ["build"] and built and "noload" not in fail and "build" not in fail:
+    io.open(built, "w").close()
+if sys.argv[1:2] == ["image"] and built and os.path.exists(built):
+    sys.exit(0)
+sys.exit(1 if sys.argv[1:2] and sys.argv[1] in fail else 0)
+'''
+
+# 가짜 mutation_check.py — 받은 인자를 JSON 으로 남긴다(컨테이너 안 스크립트의 마지막 고리를 본다).
+_FAKE_MUTATION_CHECK = r'''
+import io, json, os, sys
+with io.open(os.environ["GR_FAKE_ARGV_LOG"], "w", encoding="utf-8") as fh:
+    json.dump(sys.argv[1:], fh)
+'''
+
+# 컨테이너 인자 시험(`_check_mutation_container_passes_args`)의 절대 경로 가드 — 경로를 바꾼 뒤에도 안쪽 스크립트에 남은 절대 경로를
+#   낸다. 낱말 앞(행 처음 · 공백 · 따옴표 · `=` · 괄호 · 재지정 · 연산자 · `:` · 백틱 · `-`)과 한두 글자 옵션 뒤(`-C/abs` · `-xf/abs`)의
+#   `/` 만 절대 경로로 본다 — `tests/…` · `./.git` 같은 상대 경로는 아니다(17 · 18회차).
+# ⛔ [1.11.2 19회차 테스트 렌즈 low · 사용자 결정 26.12.04] 모듈 함수로 빼 표 시험(`_check_absolute_path_guard`)으로 지킨다. 처음엔 그
+#   시험 안에 있어, 지금 안쪽 스크립트에 없는 꼴(백틱 · `-C/abs` · `-xf/abs`)을 보는 대안을 지워도 아무것도 빨개지지 않았다.
+_ABS_PATH_RE = re.compile(r"""(?:(?<![^\s"'=(<>|;&:`-])|(?<=[\s"'=]-[A-Za-z])|(?<=[\s"'=]-[A-Za-z]{2}))"""
+                          r"""/[^\s"'();|&<>`]*""")
+# ⛔ [1.11.2 23회차 보안 렌즈 질문 · 사용자 결정 26.12.05] 거슬러 오르는 경로 조각(`..`)과 틸드(`~` · `~사용자`)도 본다. 안쪽
+#   스크립트는 호스트의 시험 폴더 안 빈 작업 폴더에서 도는데, `rm -rf ../../x` 는 두 단계면 TMPDIR 이고, `~사용자` 는 HOME 을
+#   바꿔도 실제 홈을 가리킨다(11-22 사고 계열). 처음엔 `/` 로 시작하는 낱말만 봤다.
+_UP_PATH_RE = re.compile(r"""(?<![^/\s"'=(<>|;&:`-])\.\.(?![^/\s"'();|&<>`}])""")
+_TILDE_RE = re.compile(r"""(?<![^\s"'=(<>|;&:`-])~[^\s"'();|&<>`]*""")
+
+
+def _absolute_paths_left(text):
+    """`text` 에 남은 절대 경로 · 거슬러 오르는 경로 조각 · 틸드 목록(위 `_ABS_PATH_RE` · `_UP_PATH_RE` · `_TILDE_RE`).
+
+    ⚠ [1.11.2 26회차 보안 · 적대적 렌즈 질문 · 사용자 결정 26.12.07] 이 가드는 **보호막이 아니다** — 글자 꼴만 본다.
+      `"$(dirname "$TMPDIR")"` · `"${TMPDIR%/*}"` 처럼 변수에서 부모를 계산하는 꼴은 지나간다. 호스트를 지키는 것은 컨테이너 인자
+      시험이 임시 폴더 · 홈 · 작업 폴더를 시험 폴더 세 겹 아래에 가두고 카나리로 드러내는 구조다(`_container_args_steps`). 정규식을
+      더 넓혀 막으려 하지 않는다(17 · 18 · 19 · 23 · 24회차에 걸쳐 넓혀 왔다).
+    """
+    return _ABS_PATH_RE.findall(text) + _UP_PATH_RE.findall(text) + _TILDE_RE.findall(text)
+
+
+def _check_absolute_path_guard(gr):
+    """컨테이너 인자 시험의 절대 경로 가드(`_absolute_paths_left`)는 붙여 쓴 꼴도 절대 경로로 보고, 상대 경로는 보지 않는다(1.11.2
+    19회차 테스트 렌즈 low · 사용자 결정 26.12.04).
+
+    ⛔ 그 시험은 컨테이너 전용 안쪽 스크립트를 호스트에서 실제로 돌린다 — 가드가 놓친 절대 경로를 지우는 명령은 호스트에서 실행된다
+      (26.11.22 사고 계열). 지금 안쪽 스크립트에는 붙여 쓴 꼴이 없어, 실제 스크립트만으로는 가드의 대안을 지워도 초록이었다.
+    """
+    del gr
+    cases = [("cd /abs", True), ("tar -C /abs", True), ("tar -C/abs -xf x", True), ("tar -xf/abs", True),
+             ("echo `/abs/bin`", True), (': "${X:-/abs}"', True), ("x=/abs", True), ("a|/abs", True), ("'/abs'", True),
+             ("ls ./.git", False), ("ls tests/x", False), ("a=b/c", False), ("--exclude=./.claude", False),
+             ('"$HOME/x"', False),
+             # [23회차] 거슬러 오르는 경로 · 틸드 — 상대 경로라도 시험 폴더 밖을 가리킨다.
+             ("rm -rf ../../x", True), ("cd ..", True), ("rm -rf a/../../b", True), ('rm -rf "../x"', True),
+             # [24회차 일반 렌즈 low] 기본값 확장 꼴 — 처음엔 앞의 '-' · 뒤의 '}' 를 허용 목록에 넣지 않아 놓쳤다.
+             (': "${X:-../..}"', True), ('cd "${X:-..}"', True),
+             ("rm -rf ~/x", True), ("rm -rf ~root/x", True), ("x=~", True),
+             ("v1..2", False), ("echo a~b", False), ("ls .../x", False), ("--exclude=./.git", False)]
+    missed = [(text, want) for text, want in cases if bool(_absolute_paths_left(text)) != want]
+    yield (None if not missed else
+           "절대 경로 가드(_absolute_paths_left)가 붙여 쓴 꼴을 놓치거나 상대 경로를 절대 경로로 봤다(글, 기대): %r" % missed)
+
+
+def _check_mutation_originals_apply(gr):
+    """변이 목록의 원문이 대상 파일에 **정확히 한 번씩** 있고 변이 이름이 겹치지 않는다 — 변이는 돌리지 않고 원문만 센다(1.11.2
+    17회차 테스트 렌즈 질문 · 사용자 결정 26.12.02).
+
+    ⚠ 변이 검사는 원문이 정확히 한 번 나오지 않는 변이를 '적용 실패' 로 센다(조용한 통과는 아니다). 그런데 그것은 변이를 돌려야
+      (컨테이너 · CI 조각 몇 시간) 드러나, 코드를 고친 뒤 낡은 원문이 다음 변이 실행까지 숨었다. 스위트(몇 분)에서 먼저 센다.
+    ⛔ 변이 실행 안(`mutation_check._suite_env` 의 표지)에서는 사본 대신 표지가 가리키는 **원본 저장소**를 읽어 대조한다. 적용한
+      변이의 원문은 사본에서 사라져, 사본을 읽으면 이 대조가 변이마다 빨개진다 — 처음엔 그래서 기대 문구가 없는 변이 둘이 실제 시험과
+      무관하게 늘 '기대한 이유로' 빨개졌다(17회차).
+      [19회차 테스트 렌즈 low · 사용자 결정 26.12.04] 그다음엔 표지가 있으면 대조를 건너뛰었다. 그 조건이 늘 참이 되는 편집은 변이
+      실행 안에서 등가라 잡히지 않고, 호스트 · CI 에는 '건너뜀' 만 남았다 — 이제 건너뛰지 않는다. 원본 대신 사본을 읽게 되면 변이
+      실행에서 이 대조가 빨개진다.
+      세는 함수(`_stale_originals`)와 표지는 가짜 목록 · 직접 호출로도 본다.
+    """
+    mc = _load_module(os.path.join(_HERE, "mutation_check.py"))
+    fake = {"a.txt": "one two two\n"}
+    got = mc._stale_originals([("ok", "a.txt", [("one", "1")], "e"), ("twice", "a.txt", [("two", "2")], "e"),
+                               ("missing", "a.txt", [("three", "3")], "e"), ("empty", "a.txt", [], "e"),
+                               ("lazy", "a.txt", lambda: [("one", "1"), ("three", "3")], "e")], fake.__getitem__)
+    want = [("twice", [2]), ("missing", [0]), ("empty", []), ("lazy", [1, 0])]
+    yield (None if got == want else
+           "원문 세기(_stale_originals)가 어긋난 변이를 가려내지 못했다: %r (기대 %r)" % (got, want))
+    # 표지를 뺀 환경에서 부른다 — `_suite_env` 는 바깥 환경을 물려받아, 변이 실행 안의 스위트에서는 바깥 실행이 단 표지가 이미 있다
+    #   (처음엔 그래서 표지를 다는 줄을 지운 변이가 초록이었다).
+    bare = dict((k, v) for k, v in os.environ.items() if k != mc._MUTATION_RUN_ENV)
+    with _patched(os, "environ", bare):
+        marked = mc._suite_env(os.path.join(os.sep, "nowhere")).get(mc._MUTATION_RUN_ENV)
+    yield (None if marked == mc._REPO else
+           "변이 실행의 스위트 환경에 표지(%s — 원본 저장소)가 없다 — 원문 대조가 사본을 읽어 변이마다 빨개진다: %r"
+           % (mc._MUTATION_RUN_ENV, marked))
+    # [1.11.2 18회차 테스트 렌즈 low · 사용자 결정 26.12.02] 기대 문구가 없는 변이는 아무 이유로나 빨개져도 '기대한 이유' 로 친다
+    #   (`mutation_check.main` 의 `expect is None or …`). 17회차에 이 대조가 변이마다 빨개지자 그런 변이 둘이 빈 검사가 됐다 — 아래
+    #   원본 읽기가 빠지는 날 같은 일이 되풀이되지 않게, 목록에 기대 문구 없는 변이를 두지 않는다(변이 실행 안에서도 본다).
+    noexp = [m[0] for m in mc._MUTATIONS if not m[-1]]
+    yield (None if not noexp else
+           "기대 문구가 없는 변이가 있다 — 아무 이유로나 빨개져도 '기대한 이유' 로 친다: %r" % noexp)
+    # 변이 실행 안이면 표지가 원본 저장소를 가리킨다 — 사본에는 적용한 변이의 원문이 없다(19회차: 건너뛰지 않고 원본을 읽는다).
+    root = os.environ.get(mc._MUTATION_RUN_ENV) or mc._REPO
+
+    def read(rel):
+        with io.open(os.path.join(root, rel), encoding="utf-8") as fh:
+            return fh.read()
+    names = [m[0] for m in mc._MUTATIONS]
+    dup = sorted(set(n for n in names if names.count(n) > 1))
+    stale = mc._stale_originals(mc._MUTATIONS, read)
+    yield (None if len(names) > 100 else "변이 목록을 읽지 못했다(%d개) — 이 검사가 아무것도 세지 않는다" % len(names))
+    yield (None if not stale else
+           "변이 원문이 대상 파일에 정확히 한 번 나오지 않는다(변이 검사에서 적용 실패가 된다 — 목록을 갱신할 것): %d개 %r"
+           % (len(stale), stale[:5]))
+    yield (None if not dup else "변이 이름이 겹친다: %r" % dup)
+
+
+def _check_mutation_container_passes_args(gr):
+    """변이 검사 컨테이너 스크립트는 받은 인자(`--shard` · `--only`)를 두 겹(`docker run … sh -c '…' sh "$@"` 와 안쪽
+    `mutation_check.py "$@"`)으로 끝까지 넘기고, 저장소가 붙지 않았으면(빈 /src) 2 로 끝낸다(1.11.2 9회차 테스트 렌즈 low).
+
+    ⛔ 8회차부터 CI 의 조각 작업은 `--shard K/N`(29회차부터 6조각)을 이 스크립트에 넘긴다. 처음엔 모양 검사(`_check_mutation_container_script`)가
+      라벨과 /src 확인 순서만 봐, 두 `"$@"` 가운데 하나가 빠져도 초록이었다 — 그러면 조각 작업마다 변이 전부를 돌리다
+      작업 상한(300분)에 걸려 끊기고, 로컬의 `--only` 는 조용히 무시된다.
+    docker 를 부르지 않는다: 가짜 docker 를 PATH 앞에 두어 `docker run` 의 인자를 받고, 안쪽 스크립트는 경로(/src · 사본 폴더 ·
+    tar 파일)와 python 만 이 시험의 폴더 · 인터프리터로 바꿔 실제로 돌린다.
+    [10회차] 같은 장치로 격리 플래그(`--rm` · `--network none` · 저장소 하나만 `/src:ro` · 환경 변수 없음 — 테스트 렌즈 low)와,
+    데몬에 붙지 못하거나 이미지를 만들지 못하면 `docker run` 없이 2 로 끝나는지(테스트 렌즈 질문 · 사용자 결정)도 본다.
+    [11회차] 가짜 docker 가 실제로 불리는지 먼저 보고(보안 렌즈 질문 · 사용자 결정), `--init` 과 컨테이너 안의 복사 · 풀기 실패
+    갈래(exit 2)도 본다(테스트 렌즈 low).
+    [12회차] 이미지를 만들 때 빌드 컨텍스트를 보내지 않는지(보안 렌즈 질문)와 라벨(배선 렌즈 질문)도 실제 인자로 본다.
+    [13회차] 빌드 인자의 Python 판 · 체크섬 태그 · 띄우는 이미지와, docker 가 없을 때의 2 를 본다(테스트 · 배선 렌즈 low).
+    HOME 도 샌드박스로 돌린다(보안 렌즈 질문).
+    [14회차] 베이스 이미지 다이제스트 표(판마다 자기 태그) · Dockerfile 의 `FROM ${BASE}` · 태그의 다이제스트 · 표에 없는 판의 2 를
+    본다(보안 렌즈 질문 · 사용자 결정).
+    [18 · 19회차] 안쪽 스크립트는 컨테이너처럼(최소 환경 · 빈 작업 폴더) 돌리고, 네 실행 모두 환경 · 시작 폴더를 본다. 절대 경로
+    가드는 `_absolute_paths_left`(표 시험 `_check_absolute_path_guard`)이고, /src 에 들어가지 못하면 권한 원인으로 2 다(호환성 렌즈).
+    [20회차] 빌드가 0 이어도 이미지가 로컬에 없으면(buildx docker-container 빌더) docker run 없이 2 다(호환성 렌즈).
+    [26회차] 임시 폴더 · 홈 · 작업 폴더는 시험 폴더 여러 겹 아래의 가둠이고, 끝나면(일찍 돌아와도) 층마다 둔 카나리를 본다(보안 ·
+    적대적 렌즈 질문 · 사용자 결정) — 본문은 `_container_args_steps` 다.
+    [27회차] 판정을 내렸는지(`found["gone"]`)와 가둠의 깊이 · 층별 카나리도 단언한다 — 처음엔 판정이 빠지거나 가둠이 얕아져도
+    초록이었다(테스트 렌즈 low · 사용자 결정).
+    """
+    del gr
+    found = {}
+    skipped = []
+    for result in _container_args_steps(found):
+        if isinstance(result, _Skip):
+            skipped.append(result)
+        yield result
+    if "gone" in found:
+        yield (None if not found["gone"] else
+               "컨테이너 인자 시험: 안쪽 · 바깥 스크립트가 가둔 임시 폴더 · 홈 · 작업 폴더의 상위를 지웠다(카나리 사라짐: %s) — "
+               "호스트에서 돌았다면 /tmp · 홈을 겨눴다" % ", ".join(found["gone"]))
+    elif not skipped:
+        # [1.11.2 27회차 테스트 렌즈 low · 사용자 결정 26.12.07] 건너뛰지 않았는데 판정이 없으면 그 자체가 실패다 — 처음엔 판정을 담는
+        #   줄이 빠져도 아무것도 내지 않아 초록이었다(안쪽 스크립트가 시험 폴더 밖을 지워도 알리지 못한다).
+        yield ("컨테이너 인자 시험이 카나리 판정을 내지 못했다(가둠을 만들고도 found[\"gone\"] 이 없다) — 안쪽 스크립트가 가둔 폴더의 "
+               "상위를 지워도 알리지 못한다")
+
+
+def _canary_layers(path):
+    """`path` 의 바로 위 층부터 거슬러 오르며 CANARY 가 이어서 있는 층의 수 — `_nested_tmp` 가둠의 깊이(1.11.2 27회차)."""
+    layers, d = 0, os.path.dirname(path)
+    while d and d != os.path.dirname(d) and os.path.isfile(os.path.join(d, "CANARY")):
+        layers += 1
+        d = os.path.dirname(d)
+    return layers
+
+
+def _shallow_jails(sandbox, **paths):
+    """가둔 폴더가 `sandbox` 안에서 층마다 카나리를 둔 세 겹 아래가 아니면 그 문제 줄, 아니면 None(1.11.2 27회차)."""
+    shallow = dict((name, _canary_layers(p)) for name, p in sorted(paths.items())
+                   if _canary_layers(p) < 3 or not p.startswith(sandbox + os.sep))
+    return (None if not shallow else
+            "컨테이너 인자 시험의 가둠이 얕다(시험 폴더 안 · 층마다 카나리 · 기대 3층 이상): %r — 안쪽 스크립트의 부모 계산 몇 번이 시험 "
+            "폴더 밖을 겨눈다" % shallow)
+
+
+def _container_args_steps(found):
+    """`_check_mutation_container_passes_args` 의 본문. 끝나면 사라진 카나리 목록을 `found["gone"]` 에 담는다.
+
+    ⛔ [1.11.2 26회차 보안 · 적대적 렌즈 질문 · 사용자 결정 26.12.07] 이 시험은 컨테이너 전용 안쪽 스크립트를 **호스트에서** 돌린다.
+      절대 경로 가드(`_absolute_paths_left`)는 글자 꼴만 보므로 `rm -rf "$(dirname "$TMPDIR")"` 처럼 변수에서 부모를 계산하는 꼴은
+      지나간다 — 처음엔 TMPDIR 이 시험 폴더 자체라 한 단계 위가 호스트의 /tmp 였다. 그래서 임시 폴더 · 홈 · 작업 폴더를 `_nested_tmp`
+      로 시험 폴더 세 겹 아래에 두고 층마다 카나리를 둔다 — 부모 계산이 몇 단계 올라가도 시험 폴더 안에서 멈추고 드러난다(반복 실패
+      7번의 처방: 깊이로 가두고 카나리로 드러낸다).
+    """
+    import shlex
+    sh = shutil.which("sh")
+    if os.name == "nt" or not sh:
+        yield _Skip("sh 가 없다(Windows) — 변이 검사 컨테이너 스크립트는 리눅스 · macOS 용이다")
+        return
+    sandbox = tempfile.mkdtemp(prefix="gr_test_mutrc_")
+    jails = []
+    try:
+        bin_dir = os.path.join(sandbox, "bin")
+        os.mkdir(bin_dir)
+        fake_py = os.path.join(sandbox, "fake_docker.py")
+        with io.open(fake_py, "w", encoding="utf-8") as fh:
+            fh.write(_FAKE_DOCKER)
+        docker = os.path.join(bin_dir, "docker")
+        with io.open(docker, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write('#!/bin/sh\nexec %s %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(fake_py)))
+        os.chmod(docker, 0o755)
+        run_log = os.path.join(sandbox, "docker-run.json")
+        argv_log = os.path.join(sandbox, "mutation-argv.json")
+        calls_log = os.path.join(sandbox, "docker-calls.txt")
+        # [1.11.2 13회차 보안 렌즈 질문 · 사용자 결정 26.12.01] HOME 도 샌드박스로 돌린다 — 안쪽 스크립트는 컨테이너 전용인데 이
+        #   시험은 그것을 호스트에서 실제로 돌린다. 앞으로 안쪽 스크립트에 `$HOME` · `~` 기준 정리가 더해져도 진짜 홈에 닿지 않는다.
+        #   [26회차] 홈 · 임시 폴더는 시험 폴더 세 겹 아래의 가둠이다(위 docstring).
+        home, gone_home = _nested_tmp(os.path.join(sandbox, "home"))
+        tmp_dir, gone_tmp = _nested_tmp(os.path.join(sandbox, "tmp"))
+        jails.extend((gone_home, gone_tmp))
+        # [1.11.2 27회차 테스트 렌즈 low · 사용자 결정 26.12.07] 가둠의 깊이 · 층별 카나리를 직접 본다 — 안쪽 실행이 그 폴더를 받았는지
+        #   (아래 T= · H=)만 봐서, 가둠을 얕게(시험 폴더 바로 아래 · 카나리 없음) 바꿔도 초록이었다.
+        yield _shallow_jails(sandbox, home=home, tmp=tmp_dir)
+        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), GR_FAKE_DOCKER_LOG=run_log,
+                   GR_FAKE_ARGV_LOG=argv_log, GR_FAKE_DOCKER_CALLS=calls_log, TMPDIR=tmp_dir, PYTHONIOENCODING="utf-8",
+                   HOME=home,
+                   # [1.11.2 18회차] 호스트 환경의 표지 — 안쪽 스크립트(최소 환경으로 돈다)에 닿으면 안 된다(아래).
+                   GR_HOST_ONLY="1")
+        env.pop("GR_MUTATION_PY", None)
+        dockerfile = os.path.join(_HERE, "mutation.Dockerfile")
+        cks = subprocess.run([sh, "-c", 'cksum < "$1" | cut -d" " -f1', "sh", dockerfile], capture_output=True,
+                             timeout=60, check=False).stdout.decode("ascii", "replace").strip()
+        # [1.11.2 14회차 보안 렌즈 질문 · 사용자 결정 26.12.02] 베이스 이미지는 판마다 다이제스트로 고정한다 — 표의 줄은 저마다 자기
+        #   판의 태그를 가리켜야 하고(3.9 줄이 3.12 베이스를 가리키면 3.9 검증을 했다고 믿게 된다), Dockerfile 은 넘겨받은 BASE 만
+        #   쓴다(기본값 · 고정하지 않은 태그로 만들지 않는다). 다이제스트가 그 판의 것인지는 네트워크 없이 확인하지 못한다.
+        script_text = _read_text(os.path.join(_HERE, "run_mutation_container.sh"))
+        table = re.findall(r'^\s*([0-9]+\.[0-9]+)\) base="([^"]*)" ;;\s*$', script_text, re.M)
+        bases = dict(table)
+        wrong = [(v, b) for v, b in table if not re.match(r"python:%s-slim@sha256:[0-9a-f]{64}$" % re.escape(v), b)]
+        froms = re.findall(r"^FROM\s+(.*?)\s*$", _read_text(dockerfile), re.M)
+        yield (None if {"3.12", "3.9"} <= set(bases) and len(bases) == len(table) and not wrong
+               and froms == ["${BASE}"] else
+               "베이스 이미지 다이제스트 표가 판과 맞지 않는다(판마다 python:<판>-slim@sha256:<64자> 한 줄 · Dockerfile 은 FROM "
+               "${BASE}): 표 %r · 어긋남 %r · FROM %r" % (table, wrong, froms))
+        digest = dict((v, b.rsplit(":", 1)[-1][:12]) for v, b in table)
+        # [1.11.2 11회차 보안 렌즈 질문 · 사용자 결정 26.11.30] 가짜 docker 가 실제로 불리는지 먼저 본다. 임시 폴더가 noexec 면
+        #   가짜를 실행하지 못한 sh 가 PATH 의 다음 docker(진짜)로 넘어가, 단위 시험이 실제 이미지를 빌드(네트워크)하고 컨테이너를
+        #   띄운다. 이 탐침은 진짜 docker 가 불려도 모르는 하위 명령이라 아무것도 하지 않는다.
+        subprocess.run([sh, "-c", "docker gr-fake-probe"], env=env, capture_output=True, timeout=60, check=False)
+        probed = []
+        if os.path.exists(calls_log):
+            with io.open(calls_log, encoding="utf-8") as fh:
+                probed = fh.read().split()
+        if "gr-fake-probe" not in probed:
+            yield _Skip("가짜 docker 가 실행되지 않았다(임시 폴더가 noexec 등) — 진짜 docker 를 부르지 않게 건너뛴다")
+            return
+        args = ["--shard", "2/4", "--only", "이름 · 공백 있음"]
+        # [1.11.2 10회차 테스트 렌즈 질문 · 사용자 결정 26.11.30] 변이 검사를 시작하지 못하면(데몬에 붙지 못함 · 이미지를 만들지
+        #   못함) 2 로 끝내고 docker run 을 부르지 않는다 — `|| { …; exit 2; }` 가 빠지면 docker 의 1 이 "살아남은 변이" 로 읽힌다.
+        for fail, why in (("info", "docker 데몬에 붙지 못했다"), ("image build", "를 만들지 못했다")):
+            proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args,
+                                  env=dict(env, GR_FAKE_DOCKER_FAIL=fail), capture_output=True, timeout=60, check=False)
+            err = proc.stderr.decode("utf-8", "replace")
+            yield (None if proc.returncode == 2 and why in err and not os.path.exists(run_log) else
+                   "컨테이너 스크립트가 docker 실패[%s]에서 2 로 끝나지 않았다(docker run 을 부르지 않고): exit %d · run %s · %r"
+                   % (fail, proc.returncode, os.path.exists(run_log), err[-300:]))
+        # [1.11.2 20회차 호환성 렌즈 low · 사용자 결정 26.12.04] 빌드가 0 인데 이미지가 로컬에 없으면(buildx docker-container 빌더)
+        #   2 로 끝내고 docker run 을 부르지 않는다 — 처음엔 그대로 run 으로 가 125(이미지 없음 · pull 거부)로 끝났다.
+        before = _read_text(calls_log) if os.path.exists(calls_log) else ""
+        proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args,
+                              env=dict(env, GR_FAKE_DOCKER_FAIL="image noload",
+                                       GR_FAKE_DOCKER_BUILT=os.path.join(sandbox, "built-noload")),
+                              capture_output=True, timeout=60, check=False)
+        err = proc.stderr.decode("utf-8", "replace")
+        after = (_read_text(calls_log) if os.path.exists(calls_log) else "")[len(before):].split()
+        yield (None if proc.returncode == 2 and "로컬에 없다" in err and "build" in after and "run" not in after else
+               "빌드 뒤 이미지가 로컬에 없을 때(buildx 빌더) 2 로 끝나지 않았다(docker run 을 부르지 않고): exit %d · docker 호출 %r · "
+               "%r" % (proc.returncode, after, err[-300:]))
+        # [1.11.2 12회차 보안 렌즈 질문 · 사용자 결정 26.12.01] 이미지를 만들 때 빌드 컨텍스트를 보내지 않는다 — Dockerfile 만 표준
+        #   입력으로 넘긴다. 처음엔 tests/ 폴더를 컨텍스트로 보내, 원격 docker 에 추적하지 않는 파일까지 전송됐다.
+        build_log = os.path.join(sandbox, "docker-build.json")
+        proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args,
+                              env=dict(env, GR_FAKE_DOCKER_FAIL="image", GR_FAKE_DOCKER_BUILD_LOG=build_log,
+                                       GR_FAKE_DOCKER_BUILT=os.path.join(sandbox, "built-3.9"), GR_MUTATION_PY="3.9"),
+                              capture_output=True, timeout=60, check=False)
+        built = None
+        if os.path.exists(build_log):
+            with io.open(build_log, encoding="utf-8") as fh:
+                built = json.load(fh)
+        bargv = (built or {}).get("argv") or []
+        dockerfile_text = _read_text(dockerfile)
+        stdin_ok = ((built or {}).get("stdin") or "").replace("\r\n", "\n") == dockerfile_text
+        yield (None if proc.returncode == 0 and bargv[-1:] == ["-"] and stdin_ok
+               and not any(os.path.isdir(a) for a in bargv) else
+               "이미지 빌드가 빌드 컨텍스트를 보낸다(Dockerfile 만 표준 입력으로 넘겨야 한다): exit %d · 인자 %r · 표준 입력이 "
+               "Dockerfile %s" % (proc.returncode, bargv, stdin_ok))
+        # [1.11.2 13회차 테스트 렌즈 low] 고른 Python 판을 빌드 인자로 넘기고(없으면 Dockerfile 기본값 3.12 로 만든 이미지에 3.9 태그가
+        #   붙어, 3.9 검증을 했다고 믿게 된다), 태그에 Dockerfile 체크섬을 넣는다(없으면 Dockerfile 을 고쳐도 옛 이미지를 쓴다).
+        bpairs = list(zip(bargv, bargv[1:] + [None]))
+        bargs = [b for a, b in bpairs if a == "--build-arg"] + [a.split("=", 1)[1] for a in bargv if a.startswith("--build-arg=")]
+        tags = [b for a, b in bpairs if a in ("-t", "--tag")] + [a.split("=", 1)[1] for a in bargv if a.startswith("--tag=")]
+        # [14회차] 판은 이제 고정한 베이스(BASE)에 실려 간다 — 태그에는 베이스 다이제스트도 넣는다(베이스를 올리면 새로 만든다).
+        yield (None if "3.9" in bases and bargs == ["BASE=" + bases["3.9"]] else
+               "이미지 빌드가 Python 판을 넘기지 않는다(GR_MUTATION_PY=3.9 → --build-arg BASE=%s): %r" % (bases.get("3.9"), bargs))
+        want_tag = "gr-mutation:3.9-%s-%s" % (cks, digest.get("3.9"))
+        yield (None if cks.isdigit() and tags == [want_tag] else
+               "이미지 태그에 Dockerfile 체크섬 · 베이스 다이제스트가 없다(기대 %s): %r" % (want_tag, tags))
+        # 표에 없는 판은 고정하지 않은 베이스로 만들지 않고 2 로 끝난다(docker 를 부르지 않는다).
+        before = _read_text(calls_log) if os.path.exists(calls_log) else ""
+        proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args,
+                              env=dict(env, GR_MUTATION_PY="3.99"), capture_output=True, timeout=60, check=False)
+        err = proc.stderr.decode("utf-8", "replace")
+        after = _read_text(calls_log) if os.path.exists(calls_log) else ""
+        yield (None if proc.returncode == 2 and "다이제스트를 모른다" in err and after == before else
+               "다이제스트를 모르는 판(GR_MUTATION_PY=3.99)에서 2 로 끝나지 않았다(docker 를 부르지 않고): exit %d · docker 호출 %r · %r"
+               % (proc.returncode, after[len(before):].split(), err[-300:]))
+        # [1.11.2 13회차 테스트 · 배선 렌즈 low] docker 가 없으면 2 다 — 처음엔 이 갈래를 지나는 시험이 없어(가짜 docker 가 늘 PATH 에
+        #   있다) exit 2 를 1 로 바꿔도 초록이었다. 스크립트가 docker 확인 전에 쓰는 도구만 링크한 PATH 로 돌린다.
+        nodocker = os.path.join(sandbox, "nodocker-bin")
+        os.mkdir(nodocker)
+        tools = dict((t, shutil.which(t)) for t in ("dirname", "cksum", "cut"))
+        if all(tools.values()):
+            for t, p in tools.items():
+                os.symlink(p, os.path.join(nodocker, t))
+            before = _read_text(calls_log) if os.path.exists(calls_log) else ""
+            proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args,
+                                  env=dict(env, PATH=nodocker), capture_output=True, timeout=60, check=False)
+            err = proc.stderr.decode("utf-8", "replace")
+            after = _read_text(calls_log) if os.path.exists(calls_log) else ""
+            yield (None if proc.returncode == 2 and "docker 가 없다" in err and after == before else
+                   "docker 가 없을 때 2 로 끝나지 않았다(변이 검사를 시작하지 못함 = 2): exit %d · docker 호출 %r · %r"
+                   % (proc.returncode, after[len(before):].split(), err[-300:]))
+        else:
+            yield _Skip("dirname · cksum · cut 가운데 없는 것이 있다 — docker 없음 갈래는 보지 않았다: %r" % tools)
+        proc = subprocess.run([sh, os.path.join(_HERE, "run_mutation_container.sh")] + args, env=env,
+                              capture_output=True, timeout=60, check=False)
+        seen = None
+        if os.path.exists(run_log):
+            with io.open(run_log, encoding="utf-8") as fh:
+                seen = json.load(fh)
+        i = next((j for j in range(len(seen or []) - 1) if seen[j] == "sh" and seen[j + 1] == "-c"), None)
+        inner, rest = (seen[i + 2], seen[i + 3:]) if i is not None and len(seen) > i + 2 else (None, None)
+        yield (None if proc.returncode == 0 and rest == ["sh"] + args else
+               "컨테이너 스크립트가 받은 인자를 docker run 의 sh -c 로 넘기지 않는다(바깥 \"$@\"): exit %d · %r · %r"
+               % (proc.returncode, rest, proc.stderr.decode("utf-8", "replace")[-300:]))
+        # [1.11.2 10회차 테스트 렌즈 low] 격리 플래그 — 저장소 하나만 읽기 전용(/src)으로 붙이고, 네트워크를 끄고, 끝나면 지우고,
+        #   환경 변수를 넘기지 않는다(README · 26.11.22 사고의 처방). 처음엔 위 꼬리만 단언해, `:ro` · `--network none` 을 지우거나
+        #   홈 캐시를 붙이는 `-v` 를 더해도 초록이었다 — 남는 방어는 Python 안의 삭제만 보는 감사 훅 하나다.
+        head = list(seen[:i]) if i is not None else []
+        pairs_ = list(zip(head, head[1:] + [None]))
+        vols = [b for a, b in pairs_ if a in ("-v", "--volume", "--mount")] + \
+               [a for a in head if a.startswith(("-v=", "--volume=", "--mount="))]
+        nets = [b for a, b in pairs_ if a in ("--network", "--net")] + \
+               [a.split("=", 1)[1] for a in head if a.startswith(("--network=", "--net="))]
+        envs = [a for a in head if a in ("-e", "--env", "--env-file") or a.startswith(("-e=", "--env=", "--env-file="))]
+        host = vols[0][:-len(":/src:ro")] if len(vols) == 1 and vols[0].endswith(":/src:ro") else None
+        same = bool(host) and os.path.isdir(host) and os.path.samefile(host, os.path.dirname(_HERE))
+        # [1.11.2 11회차 테스트 렌즈 low] `--init` 도 본다 — 없으면 컨테이너 안의 PID 1 이 좀비 자식을 거두지 않아 CI 조각의
+        #   대조군이 간헐적으로 빨개진다(원인이 '대조군 실패' 로만 보인다).
+        yield (None if "--rm" in head and "--init" in head and nets == ["none"] and same and not envs else
+               "컨테이너 격리 플래그가 다르다(--rm · --init · --network none · 저장소 하나만 /src:ro · 환경 변수 넘기지 않음): "
+               "rm %s · init %s · network %r · 붙인 것 %r · 환경 %r"
+               % ("--rm" in head, "--init" in head, nets, vols, envs))
+        # [1.11.2 25회차 보안 렌즈 질문 · 사용자 결정 26.12.07] 권한 축소와 프로세스 상한 — 모든 capability 를 버리고, setuid 로 권한을
+        #   얻지 못하게 하고, 프로세스 수를 묶는다(포크를 거듭하는 변이가 호스트를 다 쓰지 않게).
+        def opt_vals(name):
+            return [b for a, b in pairs_ if a == name] + [a.split("=", 1)[1] for a in head if a.startswith(name + "=")]
+        caps, secs, pids = opt_vals("--cap-drop"), opt_vals("--security-opt"), opt_vals("--pids-limit")
+        yield (None if caps == ["ALL"] and any(v in ("no-new-privileges", "no-new-privileges:true") for v in secs)
+               and len(pids) == 1 and pids[0].isdigit() and 0 < int(pids[0]) <= 4096 else
+               "컨테이너 권한 축소 · 프로세스 상한이 없다(--cap-drop ALL · --security-opt no-new-privileges · --pids-limit 1~4096): "
+               "cap-drop %r · security-opt %r · pids-limit %r" % (caps, secs, pids))
+        # [1.11.2 30회차 보안 렌즈 질문 · 사용자 결정 26.12.08] 로컬 이미지만 쓴다 — 확인과 실행 사이에 이미지가 지워지면 데몬이 이름만으로
+        #   레지스트리에서 받으려 했다(podman 의 짧은 이름 검색 · 미러에서는 다른 이미지가 받아질 여지).
+        pulls = opt_vals("--pull")
+        yield (None if pulls == ["never"] else
+               "컨테이너가 로컬에 없는 이미지를 레지스트리에서 받으려 한다(--pull never 가 없다): %r" % (pulls,))
+        # [1.11.2 12회차 배선 렌즈 질문 · 사용자 결정 26.12.01] 라벨도 실제 인자로 본다 — 모양 검사의 문자열 확인은 줄 안 어딘가에
+        #   글귀만 있어도 통과한다. 라벨이 없으면 docker CLI 가 죽은 뒤 남은 컨테이너를 정리 명령(라벨 필터)이 찾지 못한다.
+        labels = [b for a, b in pairs_ if a in ("--label", "-l")] + \
+                 [a.split("=", 1)[1] for a in head if a.startswith("--label=")]
+        # [1.11.2 15회차 상태 렌즈 low · 사용자 결정 26.12.02] 라벨 값은 실행마다 다르다(시각-PID) — 값 없는 라벨이면 안내한 정리
+        #   명령이 같은 호스트에서 돌던 다른 실행까지 멈춘다. 시작할 때 찍는 정리 명령도 이 실행의 값을 가리킨다.
+        run_vals = [lb.split("=", 1)[1] for lb in labels if lb.startswith("gr-mutation=")]
+        yield (None if len(labels) == 1 and len(run_vals) == 1 and re.match(r"^[0-9]{14}-[0-9]+$", run_vals[0]) else
+               "컨테이너 라벨이 실행별 gr-mutation=<값> 이 아니다(docker run 인자) — 값이 없으면 정리 명령이 다른 실행까지 멈추고, "
+               "라벨이 없으면 남은 컨테이너를 찾지 못한다: %r" % labels)
+        stop_cmd = "docker stop $(docker ps -q --filter label=gr-mutation=%s)" % (run_vals[0] if run_vals else "?")
+        run_err = proc.stderr.decode("utf-8", "replace")
+        yield (None if run_vals and stop_cmd in run_err else
+               "정리 안내가 이 실행의 라벨을 가리키지 않는다(기대 %r): %r" % (stop_cmd, run_err[-300:]))
+        # [1.11.2 13회차 테스트 렌즈 low] 띄우는 이미지도 판 · 체크섬 태그다(GR_MUTATION_PY 가 없으면 3.12). [14회차] 다이제스트도.
+        want_run = "gr-mutation:3.12-%s-%s" % (cks, digest.get("3.12"))
+        yield (None if head[-1:] == [want_run] else
+               "컨테이너가 판 · Dockerfile 체크섬 태그가 아닌 이미지로 돈다(기대 %s): %r" % (want_run, head[-1:]))
+        if inner is None:
+            return
+        # 안쪽 스크립트를 이 시험의 폴더로 옮겨 실제로 돌린다 — 바꿀 자리가 사라졌으면(스크립트 모양이 바뀜) 그 사실을 알린다.
+        src, repo, tar = (os.path.join(sandbox, n) for n in ("src", "repo", "src.tar"))
+        os.makedirs(os.path.join(src, "tests"))
+        with io.open(os.path.join(src, "tests", "mutation_check.py"), "w", encoding="utf-8") as fh:
+            fh.write(_FAKE_MUTATION_CHECK)
+
+        left_abs = []
+
+        def moved(src_dir, repo_dir=repo):
+            # 자리 표시를 거쳐 바꾼다 — 차례로 바꾸면 앞에서 넣은 시험 경로 안의 '/src' 가 다시 바뀐다.
+            pairs = (("/tmp/src.tar", tar), ("/home/tester/repo", repo_dir), ("/src", src_dir),
+                     ("exec python ", None))
+            text = inner
+            for n, (old, _new) in enumerate(pairs):
+                if old not in text:
+                    return None
+                text = text.replace(old, "@@GR%d@@" % n)
+            # ⛔ [1.11.2 17회차 적대적 렌즈 질문 · 사용자 결정 26.12.02] 바꾼 뒤에도 절대 경로가 남으면 돌리지 않는다. 이 시험은 컨테이너
+            #   전용 안쪽 스크립트를 **호스트에서** 실제로 돌린다 — 안쪽 스크립트에 다른 절대 경로(`/home/tester/.cache` 등)를 지우는
+            #   명령이 더해지면 그대로 호스트에서 실행된다(26.11.22 사고 계열: 호스트에서 돈 삭제가 홈을 지웠다). 낱말 앞(행 처음 ·
+            #   공백 · 따옴표 · `=` · 괄호 · 재지정 · 연산자)의 `/` 만 절대 경로로 본다 — `tests/…` · `./.git` 같은 상대 경로는 아니다.
+            #   [1.11.2 18회차 배선 렌즈 질문 · 사용자 결정 26.12.02] `-` · 백틱 뒤와 한두 글자 옵션 뒤(`-C/abs` · `-xf/abs`)도 본다 —
+            #   `${X:-/abs}` · 백틱 안의 명령처럼 붙여 쓴 꼴을 처음엔 보지 않았다. [19회차] 가드는 모듈 함수(`_absolute_paths_left`)다.
+            left = _absolute_paths_left(text)
+            if left:
+                left_abs[:] = left
+                return None
+            for n, (_old, new) in enumerate(pairs):
+                text = text.replace("@@GR%d@@" % n, "exec %s " % shlex.quote(sys.executable) if new is None
+                                    else shlex.quote(new))
+            return text
+
+        # ⛔ [1.11.2 18회차 보안 · 테스트 렌즈 질문 · 사용자 결정 26.12.02] 안쪽 스크립트는 컨테이너처럼 돌린다 — 환경 변수를 물려받지
+        #   않고(실제 `docker run` 은 하나도 넘기지 않는다), 빈 작업 폴더(이미지의 WORKDIR 자리)에서 시작한다. 처음엔 호스트 환경
+        #   전체(`XDG_CACHE_HOME` 등)를 물려받고 실제 저장소 루트에서 돌아, `rm -rf "$XDG_CACHE_HOME/…"` 나 `cd` 앞의 상대 경로 정리가
+        #   안쪽 스크립트에 더해지면 절대 경로 가드를 지나 호스트에서 실행됐다. 넘기는 것은 PATH(sh · tar · mkdir) · HOME · TMPDIR(시험
+        #   폴더)와 가짜 mutation_check.py 의 기록 경로뿐이다.
+        #   [26회차] 작업 폴더도 세 겹 아래의 가둠이다 — 맨 아래 층은 비어 있다(카나리는 그 위 층들에 있다).
+        work, gone_work = _nested_tmp(os.path.join(sandbox, "work"))
+        jails.append(gone_work)
+        yield _shallow_jails(sandbox, work=work)
+        probe_log = os.path.join(sandbox, "inner-probe.txt")
+        inner_env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": tmp_dir, "GR_FAKE_ARGV_LOG": argv_log}
+
+        def run_inner(text):
+            # [1.11.2 19회차 테스트 렌즈 low · 사용자 결정 26.12.04] 안쪽 실행 넷이 모두 이 함수로 돌고, 매번 시작 폴더와 호스트 표지가
+            #   보였는지 적는다(안쪽 스크립트 앞에 붙인 한 줄). 처음엔 첫 실행만 적어, 나머지 세 실행을 호스트 환경 · 저장소 루트로
+            #   되돌려도 초록이었다. 반환: (실행 결과, 환경 · 시작 폴더 문제 둘 — 없으면 None).
+            if os.path.exists(probe_log):
+                os.remove(probe_log)
+            probe = ('{ pwd; echo "T=$TMPDIR"; echo "H=$HOME"; if [ -n "${GR_HOST_ONLY+x}" ]; then echo HOST; fi; } > %s\n'
+                     % shlex.quote(probe_log))
+            done = subprocess.run([sh, "-c", probe + text, "sh"] + args, env=inner_env, cwd=work, capture_output=True,
+                                  timeout=60, check=False)
+            seen = None
+            if os.path.exists(probe_log):
+                with io.open(probe_log, encoding="utf-8") as fh:
+                    seen = fh.read().splitlines()
+            started = seen[0] if seen else None
+            return done, [
+                None if seen is not None and "HOST" not in seen[1:] else
+                "컨테이너 안 스크립트를 호스트 환경 변수를 물려받은 채 돌렸다(실제 컨테이너는 하나도 넘기지 않는다): %r" % (seen,),
+                None if started and os.path.realpath(started) == os.path.realpath(work) else
+                "컨테이너 안 스크립트를 빈 작업 폴더(WORKDIR 자리)가 아닌 곳에서 돌렸다: %r (기대 %r)" % (started, work),
+                # [26회차 보안 · 적대적 렌즈 질문] 임시 폴더 · 홈도 세 겹 아래의 가둠이다 — 시험 폴더 바로 아래면 부모 계산 한 번이
+                #   호스트의 /tmp 를 겨눈다.
+                None if seen is not None and "T=" + tmp_dir in seen and "H=" + home in seen else
+                "컨테이너 안 스크립트의 TMPDIR · HOME 이 시험 폴더 세 겹 아래의 가둠이 아니다(기대 T=%s · H=%s): %r"
+                % (tmp_dir, home, seen)]
+
+        script = moved(src)
+        if script is None:
+            yield ("컨테이너 안 스크립트에 바꾸지 않은 절대 경로가 있다(%r · 거슬러 오르는 '..' · 틸드 '~' 도 센다) — 이 시험은 "
+                   "안쪽 스크립트를 호스트에서 돌리므로 돌리지 않는다 · 그 경로를 이 시험의 바꿀 목록에 더한다" % left_abs if left_abs else
+                   "컨테이너 안 스크립트의 모양이 바뀌었다(/src · /home/tester/repo · /tmp/src.tar · exec python) — 이 시험을 고친다")
+            return
+        proc, where = run_inner(script)
+        got = None
+        if os.path.exists(argv_log):
+            with io.open(argv_log, encoding="utf-8") as fh:
+                got = json.load(fh)
+        yield (None if proc.returncode == 0 and got == args else
+               "컨테이너 안 스크립트가 받은 인자를 mutation_check.py 로 넘기지 않는다(안쪽 \"$@\"): exit %d · %r · %r"
+               % (proc.returncode, got, proc.stderr.decode("utf-8", "replace")[-300:]))
+        for problem in where:
+            yield problem
+        empty = os.path.join(sandbox, "empty")
+        os.mkdir(empty)
+        proc, where = run_inner(moved(empty))
+        err = proc.stderr.decode("utf-8", "replace")
+        # [19회차] 빈 /src 는 읽을 수 있다 — 권한 원인으로 안내하지 않는다.
+        yield (None if proc.returncode == 2 and "저장소가 컨테이너에 붙지 않았다" in err and "열지 못한다" not in err else
+               "저장소가 붙지 않은(빈 /src) 컨테이너에서 2 로 끝나지 않았다: exit %d · %r" % (proc.returncode, err[-300:]))
+        for problem in where:
+            yield problem
+        # [1.11.2 11회차 테스트 렌즈 low] 복사 · 풀기 실패 갈래도 실제로 지난다. 처음엔 읽을 수 있는 /src 와 빈 /src 만 넣어, 복사를
+        #   `tar | tar` 파이프로 되돌리거나(앞 tar 의 실패를 뒤 tar 가 삼킨다 — 1회차에 고친 자리) `exit 2` 를 1 로 바꿔도 초록이었다.
+        #   그러면 호스트 uid 가 1000 이 아닌 PC 에서 남이 읽을 수 없는 파일 하나로 부분 사본을 돌리거나, '살아남은 변이' 와 같은
+        #   1 로 끝나 원인이 가려진다.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            yield _Skip("root 는 0000 파일도 읽는다 — 컨테이너 안 복사 실패 갈래는 root 가 아닌 사용자로 본다")
+        else:
+            locked = os.path.join(sandbox, "src-locked")
+            shutil.copytree(src, locked)
+            secret = os.path.join(locked, "secret.json")
+            with io.open(secret, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.chmod(secret, 0)
+            if os.path.exists(argv_log):
+                os.remove(argv_log)
+            proc, where = run_inner(moved(locked))
+            err = proc.stderr.decode("utf-8", "replace")
+            yield (None if proc.returncode == 2 and "저장소를 컨테이너로 복사하지 못했다" in err
+                   and not os.path.exists(argv_log) else
+                   "컨테이너 안 복사 실패(읽지 못하는 파일)에서 2 로 끝나지 않았다(mutation_check.py 를 부르지 않고): "
+                   "exit %d · 불림 %s · %r" % (proc.returncode, os.path.exists(argv_log), err[-300:]))
+            # [1.11.2 30회차 보안 렌즈 low · 사용자 결정 26.12.08] 안내는 권한을 풀라고 하지 않는다 — 결과 파일은 코드가 인용돼 일부러
+            #   0600 이다(`_write_json_atomic`). 처음엔 '남이 읽을 수 있게 한다' 고 안내했다.
+            yield (None if "저장소 밖으로 옮기거나 uid 1000 계정에서 돌린다" in err and "남이 읽을 수 있게" not in err else
+                   "컨테이너 안 복사 실패 안내가 읽지 못하는 파일의 권한을 풀라고 한다(결과 · 비밀 파일은 일부러 0600): %r" % err[-300:])
+            for problem in where:
+                yield problem
+            # [1.11.2 19회차 호환성 렌즈 low · 사용자 결정 26.12.04] 컨테이너 사용자가 /src 에 들어가지 못하면(호스트 uid 가 1000 이
+            #   아니고 저장소 루트가 0700) 권한 원인을 알리고 2 로 끝낸다. 처음엔 '붙지 않았다(VM 공유 폴더 밖 · 원격 docker)' 로만
+            #   안내했다. 0 모드 폴더는 소유자도 들어가지 못한다(root 는 위에서 건너뛴다).
+            noperm = os.path.join(sandbox, "src-noperm")
+            shutil.copytree(src, noperm)
+            if os.path.exists(argv_log):
+                os.remove(argv_log)
+            os.chmod(noperm, 0)
+            try:
+                proc, where = run_inner(moved(noperm))
+            finally:
+                os.chmod(noperm, 0o700)
+            err = proc.stderr.decode("utf-8", "replace")
+            yield (None if proc.returncode == 2 and "저장소 폴더를 열지 못한다" in err and not os.path.exists(argv_log) else
+                   "컨테이너 안 /src 에 들어가지 못할 때 권한 원인으로 2 로 끝나지 않았다(mutation_check.py 를 부르지 않고): "
+                   "exit %d · 불림 %s · %r" % (proc.returncode, os.path.exists(argv_log), err[-300:]))
+            # [1.11.2 33회차 보안 렌즈 low · 사용자 결정 26.12.09] 이 안내도 권한을 풀라고 하지 않는다 — 처음엔 저장소 폴더와 tests/ 에
+            #   o+rx 를 주라고 해, 일부러 잠근 저장소(git 이 무시하는 .env 포함)를 같은 호스트의 다른 계정에 열게 했다.
+            yield (None if "uid 1000 계정에서 돌리거나" in err and "권한은 풀지 않는다" in err and "o+rx" not in err else
+                   "컨테이너 안 /src 에 들어가지 못할 때 안내가 저장소 폴더의 권한을 풀라고 한다: %r" % err[-300:])
+            for problem in where:
+                yield problem
+        # 사본 폴더 자리가 파일이면 mkdir 이 실패한다 — 풀기 실패 갈래.
+        blocked = os.path.join(sandbox, "repo-is-a-file")
+        with io.open(blocked, "w", encoding="utf-8") as fh:
+            fh.write("")
+        if os.path.exists(argv_log):
+            os.remove(argv_log)
+        proc, where = run_inner(moved(src, blocked))
+        err = proc.stderr.decode("utf-8", "replace")
+        yield (None if proc.returncode == 2 and "저장소 사본을 풀지 못했다" in err and not os.path.exists(argv_log) else
+               "컨테이너 안 풀기 실패(사본 폴더를 만들지 못함)에서 2 로 끝나지 않았다(mutation_check.py 를 부르지 않고): "
+               "exit %d · 불림 %s · %r" % (proc.returncode, os.path.exists(argv_log), err[-300:]))
+        for problem in where:
+            yield problem
+    finally:
+        # 지우기 전에 카나리를 본다 — 일찍 돌아온 경우(스크립트 모양이 바뀜 등)에도 그때까지의 실행을 본다.
+        if jails:
+            found["gone"] = [c for missing in jails for c in missing()]
+        _rmtree_sandbox(sandbox, sandbox)
+
+
+def _check_prepared_left_order(gr):
+    """남은 준비 diff 나열(`_say_prepared_left`)은 최근 것부터 `limit`(5)개만 경로 · 나이로 찍고, 넘친 수를 `… 외 N개` 로
+    알린다(1.11.2 10회차 테스트 렌즈 질문 · 사용자 결정 26.11.30).
+
+    ⛔ 처음엔 시험이 준비 diff 1개로만 지나, 정렬(`reverse=True`)이나 상한을 지워도 초록이었다 — 준비가 여럿 남으면 방금 만든 이
+      세션의 준비(준비 출력의 `diff:` 줄과 맞춰 볼 것)가 목록 끝으로 밀려 잘리거나, 목록이 끝없이 길어진다.
+    """
+    folder = tempfile.mkdtemp(prefix="gr_test_left_")
+    try:
+        now = time.time()
+        # 이름 차례와 시각 차례를 어긋나게 둔다 — 이름순(`_prepared_names`)으로 받아도 정렬이 빠지면 드러난다. 값은 분.
+        ages = {"a": 7, "b": 1, "c": 5, "d": 2, "e": 6, "f": 3, "g": 4}
+        names = []
+        for key in sorted(ages):
+            name = "fallback-%s.diff" % (key * 8)
+            path = os.path.join(folder, name)
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            when = now - ages[key] * 60 - 30
+            os.utime(path, (when, when))
+            names.append(name)
+        lines = []
+        real = gr._safe_print
+        gr._safe_print = lambda text="": lines.append(str(text))
+        try:
+            gr._say_prepared_left(folder, names)
+        finally:
+            gr._safe_print = real
+        shown = [os.path.basename(ln.strip().split(" (")[0]) for ln in lines if ln.strip().startswith(folder)]
+        want = ["fallback-%s.diff" % (k * 8) for k in ("b", "d", "f", "g", "c")]
+        yield (None if shown == want and lines and lines[0].endswith("(1분 전)") and lines[-1].strip() == "… 외 2개" else
+               "남은 준비 나열이 최근 것부터 5개 · 넘친 수 줄이 아니다: %r (기대 %r · 첫 줄 '(1분 전)' · '… 외 2개'): %r"
+               % (shown, want, lines))
+    finally:
+        _rmtree_sandbox(folder, folder)
+
+
+# 판정 · 기록 mode — 결과를 남긴 뒤의 중단 · 예외 안내가 `결과를 이미 남겼다` 로 말한다. 스크립트 상수를 베끼지 않고 여기 적는다.
+_JUDGED_MODES_EXPECTED = ("reviewed", "text_fallback", "parse_failed", "response_lost", "lens_reviewed", "fallback_reviewed")
+
+
+def _check_in_gate_dir(gr):
+    """`_in_gate_dir` 는 게이트가 읽는 결과 폴더(신뢰 상태 ok) 바로 안의 경로만 참으로 본다(1.11.2 21회차 일반 · 배선 · 적대적 렌즈).
+
+    ⛔ `--out` 없이 받은 판정이 여기서 거짓이면 `finish` 가 2 로 끝낸다. 리눅스의 믿을 수 없는 폴더(링크 · 남의 소유)는 `_state_dir` 가
+      폴더 없이(None) 답해 시나리오로 보지만, Windows 의 공유 폴더(`shared`)는 폴더를 주며 신뢰 상태만 다르다 — 그 갈래는 여기서 본다.
+    """
+    base = tempfile.mkdtemp(prefix="gr_test_gatedir_")
+    try:
+        inside = os.path.join(base, "gemini_review_x.json")
+        other = os.path.join(base, "sub", "gemini_review_x.json")
+        cases = [("ok 폴더 안", (base, "ok"), inside, True), ("공유 폴더(shared)", (base, "shared"), inside, False),
+                 ("믿을 수 없음(None)", (None, "unsafe"), inside, False), ("다른 폴더", (base, "ok"), other, False)]
+        wrong = []
+        for label, answer, path, want in cases:
+            with _patched(gr, "_state_dir", lambda create=False, a=answer: a):
+                got = gr._in_gate_dir(path)
+            if got is not want:
+                wrong.append((label, got))
+
+        def broken(create=False):
+            raise OSError("테스트: 상태 폴더를 읽지 못함")
+        with _patched(gr, "_state_dir", broken):
+            if gr._in_gate_dir(inside) is not False:
+                wrong.append(("판단 실패", True))
+        yield (None if not wrong else "게이트 결과 폴더 판단(_in_gate_dir)이 어긋났다: %r" % wrong)
+    finally:
+        shutil.rmtree(base, True)
+
+
+def _check_judged_result_modes(gr):
+    """결과를 남긴 뒤의 중단 · 예외 안내는 판정 · 기록 mode **전부**를 `결과를 이미 남겼다` 로, 그 밖의 mode 를 `리뷰가 수행되지
+    않은 결과(<mode>)를 이미 남겼다` 로 알린다(1.11.2 9회차 배선 렌즈 low).
+
+    ⛔ 처음엔 시나리오가 `reviewed` 와 `timeout` 만 지나, `_JUDGED_RESULT_MODES` 에서 렌즈 기록(`lens_reviewed`)이나 텍스트 원문이
+      빠져도 초록이었다 — 그러면 `--record-lens` 가 기록한 뒤 정리 도중의 중단이 "리뷰가 수행되지 않은 결과(lens_reviewed)" 로
+      찍혀, SKILL.md 대로 읽은 사람이 렌즈를 다시 띄운다. `finish` 의 사본 줄도 같은 집합으로 가른다.
+    """
+    judged = set(_JUDGED_MODES_EXPECTED)
+    others = sorted(set(gr._MODE_EXIT) - judged)
+    yield (None if set(gr._JUDGED_RESULT_MODES) == judged else
+           "판정 · 기록 mode 집합이 다르다: 빠짐 %r · 섞임 %r"
+           % (sorted(judged - set(gr._JUDGED_RESULT_MODES)), sorted(set(gr._JUDGED_RESULT_MODES) - judged)))
+    yield None if others else "_MODE_EXIT 에서 판정 · 기록이 아닌 mode 를 찾지 못했다 — 시험이 비수행 쪽을 보지 못한다"
+    wrong = []
+    # [1.11.2 32회차 적대적 렌즈 질문 · 사용자 결정 26.12.08] 판정이 없는 응답(텍스트 원문 · 파싱 실패 · 응답 뒤 오류)을 남긴 뒤면 그
+    #   사실(과 원래 종료코드)을 같은 줄에 싣는다 — 판정 · 렌즈 기록에는 붙이지 않는다.
+    no_verdict = {"text_fallback": "(판정이 없는 응답이다 — 원래 종료코드 6 의 뜻대로 읽는다)",
+                  "parse_failed": "(판정이 없는 응답이다 — 원래 종료코드 1 의 뜻대로 읽는다)",
+                  "response_lost": "(판정이 없는 응답이다 — response_lost)"}
+    wrong_nv = []
+    for mode in list(_JUDGED_MODES_EXPECTED) + others:
+        for signame in ("SIGTERM", None):
+            buf = io.StringIO()
+            try:
+                raise RuntimeError("시험")
+            except RuntimeError as exc:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                    gr._say_after_recorded("결과 폴더의 시험.json", None if signame else exc, signame, False, mode)
+            out = buf.getvalue()
+            if mode in judged:
+                ok = "결과를 이미 남겼다" in out and "리뷰가 수행되지 않은" not in out
+            else:
+                ok = "리뷰가 수행되지 않은 결과(%s)를 이미 남겼다" % mode in out and "결과를 이미 남겼다" not in out
+            if not ok:
+                wrong.append("%s · %s" % (mode, signame or "예외"))
+            if mode in judged and (("결과를 이미 남겼다" + no_verdict.get(mode, "")) not in out
+                                   or (mode not in no_verdict and "판정이 없는 응답" in out)):
+                wrong_nv.append("%s · %s" % (mode, signame or "예외"))
+    yield (None if not wrong else
+           "결과를 남긴 뒤의 안내가 판정 · 기록 mode 를 다르게 알린다(판정 · 기록은 '결과를 이미 남겼다', 그 밖은 '리뷰가 수행되지 "
+           "않은 결과'): %r" % wrong)
+    yield (None if not wrong_nv else
+           "결과를 남긴 뒤의 안내가 판정이 없는 응답(텍스트 원문 · 파싱 실패 · 응답 뒤 오류)을 판정과 같게 알리거나 원래 종료코드가 "
+           "다르다: %r" % wrong_nv)
+
+
+def _check_review_runner_refuses_missing_tmpdir(gr):
+    """시험용 리뷰 실행기(`_review_runner`)는 물려줄 TMPDIR 이 없으면 자식을 띄우지 않는다(1.11.2).
+
+    ⛔ [26.11.22 사고의 실제 경로 · 1.11.2 1회차 테스트 렌즈 low] TMPDIR 이 사라진 채 자식을 띄우면 tempfile 이 조용히 /tmp 로
+      물러나 정리 경로의 조부모가 `/` 가 된다. 이 가드는 평소 실행에서 불리지 않아, 지워져도 스위트가 초록이었다.
+    """
+    del gr
+    sandbox = tempfile.mkdtemp(prefix="gr_test_runner_tmp_")
+    try:
+        gone = os.path.join(sandbox, "gone")
+        try:
+            # 상태 폴더도 가둔다 — 가드가 죽은 변이에서는 자식이 실제로 뜬다.
+            _review_runner(sandbox, dict(_state_env(sandbox), TMPDIR=gone))(["approve", "--staged"])
+            refused = False
+        except RuntimeError:
+            refused = True
+        yield None if refused else "TMPDIR 이 없는데 자식을 띄웠다 — tempfile 이 /tmp 로 물러날 수 있다"
+    finally:
+        _rmtree_sandbox(sandbox, sandbox)
 
 
 def _check_mutation_check_is_robust(gr):
@@ -3664,6 +5470,10 @@ spec = importlib.util.spec_from_file_location("gemini_review", sys.argv[1])
 gr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gr)
 verdict = sys.argv[2]
+# [1.11.2 2회차 테스트 렌즈 low] 물려받은 SIGINT 무시(비대화형 셸의 백그라운드 실행 — 26.09.14 실측)를 기본으로 되돌린다.
+#   `double_sigint` 가 "그 순간 SIGINT 가 무시 상태인가" 를 보므로, 처음부터 무시 상태면 그 검사가 죽는다.
+import signal as _sig0
+_sig0.signal(_sig0.SIGINT, _sig0.default_int_handler)
 
 def fake_invoke(agy, model, args, root_, schema_path, prompt):
     return gr._AgyRun(0, stdout=json.dumps({"verdict": verdict, "summary": "t", "findings": []}))
@@ -3683,6 +5493,15 @@ def fake_body(verdict_, **extra):
         body = {"verdict": verdict_, "summary": "t", "findings": []}
         body.update(extra)
         return gr._AgyRun(0, stdout=json.dumps(body))
+    return invoke
+
+# [1.11.2 16회차 테스트 렌즈 low] 실제 agy 래퍼 꼴(`usage` 포함)의 응답 — 응답 뒤 중단이 보충한 호출에 응답한 호출의 usage 가
+#   실리는지 본다. `fake_body` 는 래퍼가 없어 usage 가 원래도 None 이라, 보충이 엉뚱한 호출을 넘겨도 시험이 가르지 못했다.
+def fake_wrapped(verdict_, input_tokens):
+    def invoke(agy, model, args, root_, schema_path, prompt):
+        body = {"verdict": verdict_, "summary": "t", "findings": []}
+        return gr._AgyRun(0, stdout=json.dumps({"status": "SUCCESS", "response": json.dumps(body),
+                                                "usage": {"input_tokens": input_tokens, "output_tokens": 7}}))
     return invoke
 
 def boom_render(p):
@@ -3731,7 +5550,7 @@ if verdict == "boom_nowrite":
 if verdict == "boom_nocopy":
     special["boom_nocopy"] = fake_body("request_changes")
     gr._render = boom_render
-    gr._copy_to_result_dir = lambda payload: False
+    gr._copy_to_result_dir = lambda payload, sweep=True: False   # [21회차 배선 렌즈 low] 실행 코드는 sweep=False 로 부른다
 if verdict == "boom_internal_nowrite":
     special["boom_internal_nowrite"] = fake_boom
     gr._write_out = lambda *a, **k: None
@@ -3758,12 +5577,352 @@ if verdict == "pipe_boom":
         _tb.print_exc = broken
         raise BrokenPipeError(32, "테스트: 닫힌 파이프")
     gr._render = pipe_render
+# [1.11.2] 응답을 받은 뒤 결과를 쓰기 전의 **중단 신호** — Ctrl+C(KeyboardInterrupt) · SIGTERM(`_Interrupted`). 신호를 실제로
+#   보내지 않고 같은 자리에서 같은 예외를 낸다(Windows 의 os.kill(SIGTERM) 은 잡을 수 없는 강제 종료다).
+if verdict in ("render_sigint", "render_sigterm", "sigint_nowrite"):
+    special[verdict] = fake_body("request_changes")
+
+    def stop_render(p):
+        if verdict == "render_sigterm":
+            import signal as _sig
+            raise gr._Interrupted(_sig.SIGTERM)
+        raise KeyboardInterrupt
+    gr._render = stop_render
+    if verdict == "sigint_nowrite":
+        gr._write_out = lambda *a, **k: None
+if verdict == "wait_sigint":
+    # 응답을 기다리는 동안의 중단 — 그대로 interrupted(비수행)다.
+    def stop_wait(*a, **k):
+        raise KeyboardInterrupt
+    special["wait_sigint"] = stop_wait
+if verdict == "double_sigint":
+    # [1.11.2 1회차 적대적 렌즈 low] 응답 뒤 첫 Ctrl+C 로 response_lost 를 쓰는 도중 두 번째 Ctrl+C 가 온다. 신호를 실제로
+    #   보내지 않고, 그 순간 SIGINT 가 무시 상태가 아니면 KeyboardInterrupt 를 낸다(전달된 것과 같다).
+    import signal as _sig2
+    special["double_sigint"] = fake_body("request_changes")
+
+    def stop_render2(p):
+        raise KeyboardInterrupt
+    gr._render = stop_render2
+    real_write2 = gr._write_out
+
+    def second_ctrl_c(out_path, payload, *a, **k):
+        if (payload.get("_meta") or {}).get("mode") == "response_lost" \
+                and _sig2.getsignal(_sig2.SIGINT) is not _sig2.SIG_IGN:
+            raise KeyboardInterrupt
+        return real_write2(out_path, payload, *a, **k)
+    gr._write_out = second_ctrl_c
+if verdict == "boom_double_sigint":
+    # [1.11.2 3회차 테스트 · 배선 렌즈 low] 응답 뒤 내부 오류(예외 갈래)로 response_lost 를 쓰는 도중 Ctrl+C 가 온다. 예외 갈래도
+    #   기록하는 동안 SIGINT 를 무시해야 기록이 남는다 — 처음엔 중단 갈래(double_sigint)만 시험해, 예외 갈래의 무시가 빠져도 초록이었다.
+    import signal as _sig3
+    special["boom_double_sigint"] = fake_body("request_changes")
+    gr._render = boom_render
+    real_write3 = gr._write_out
+
+    def ctrl_c_while_recording(out_path, payload, *a, **k):
+        if (payload.get("_meta") or {}).get("mode") == "response_lost" \
+                and _sig3.getsignal(_sig3.SIGINT) is not _sig3.SIG_IGN:
+            raise KeyboardInterrupt
+        return real_write3(out_path, payload, *a, **k)
+    gr._write_out = ctrl_c_while_recording
+if verdict in ("sweep_sigterm", "sweep_sigterm_out", "outfail_sweep_sigterm"):
+    # [1.11.2 1회차 상태 렌즈 low] 판정을 쓴 뒤 보존 기한 정리 도중 SIGTERM 이 온다 — 이미 남긴 판정 뒤에 response_lost 를
+    #   쌓지 않는다. [2회차 상태 · 배선 · 테스트 렌즈 low] `--out` 판정도 덮지 않는다 · `--out` 에 못 쓰고 사본만 남은 경우도 같다.
+    import signal as _sig3
+    special[verdict] = fake_body("approve")
+    real_sweep = gr._sweep_old_results
+    fired3 = []
+
+    def sweep_then_stop():
+        if not fired3:
+            fired3.append(1)
+            raise gr._Interrupted(_sig3.SIGTERM)
+        return real_sweep()
+    gr._sweep_old_results = sweep_then_stop
+if verdict in ("out_fail", "boom_outfail", "outfail_sweep_sigterm", "out_copy_fail", "out_fail_approve", "timeout_outfail",
+               "boom_outcopy_fail", "preboom_outfail"):
+    # [1.11.2 — 1.11.1 2회차 적대적 렌즈 질문] 시작할 때의 `--out` 무효화는 통과하고, 최종 결과만 그 경로에 쓰지 못한다.
+    # [1.11.2 6회차 테스트 렌즈] out_copy_fail: 결과 폴더 사본도 실패한다 · out_fail_approve: 승인 판정의 사본으로 게이트가 연다.
+    # [1.11.2 7회차] timeout_outfail: 리뷰가 수행되지 않은 결과(시간 초과)의 사본.
+    # [1.11.2 25회차 배선 렌즈 low] preboom_outfail: 응답 **전** 내부 오류 — `--out` 에만 못 쓰고 결과 폴더 사본은 남는다.
+    special[verdict] = (fake_timeout if verdict == "timeout_outfail" else fake_boom if verdict == "preboom_outfail" else
+                        fake_body("approve" if verdict == "out_fail_approve" else "request_changes"))
+    if verdict in ("out_copy_fail", "boom_outcopy_fail"):
+        gr._copy_to_result_dir = lambda payload, sweep=True: False
+    argv_ = sys.argv[3:]
+    target = argv_[argv_.index("--out") + 1]
+    real_write = gr._write_out
+
+    def picky_write(out_path, payload, *a, **k):
+        if out_path == target and (payload.get("_meta") or {}).get("mode") != "in_progress":
+            return None
+        return real_write(out_path, payload, *a, **k)
+    gr._write_out = picky_write
+    if verdict in ("boom_outfail", "boom_outcopy_fail"):
+        gr._render = boom_render
+if verdict in ("resdir_fail_approve", "resdir_fail_timeout", "resdir_fail_parse"):
+    # [1.11.2 20회차 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 없이 돌린 실행의 결과를 결과 폴더에 쓰지 못한다(디스크 가득 ·
+    #   쓰기 오류). 판정(승인)이면 2 로 끝내고, 판정이 없는 결과(시간 초과)는 원래 코드 그대로다.
+    # [21회차 일반 · 테스트 렌즈] resdir_fail_parse: 판정이 없는 Gemini 응답(파싱 실패) — 2 지만 판정이라 부르지 않는다.
+    special[verdict] = (fake_timeout if verdict == "resdir_fail_timeout" else
+                        (lambda *a, **k: gr._AgyRun(0, stdout="리뷰가 아닌 문장")) if verdict == "resdir_fail_parse" else
+                        fake_body("approve"))
+    real_write_rd = gr._write_out
+
+    def resdir_write(out_path, payload, *a, **k):
+        if out_path is None:
+            return None
+        return real_write_rd(out_path, payload, *a, **k)
+    gr._write_out = resdir_write
+if verdict in ("sweep_mark", "boom_sweep"):
+    # [1.11.2 16회차 상태 렌즈 질문 · 사용자 결정 26.12.02] 응답 뒤 내부 오류의 기록(`_record_failure`)은 보존 기한 정리를 하지
+    #   않는다 — 신호를 모두 무시하는 구간 안이다. 정리를 부르면 표지 줄을 찍는다. sweep_mark 는 같은 표지가 정상 판정(`finish`)
+    #   에서는 찍히는지 보는 대조다(표지가 실제 정리 자리에 닿는다).
+    special[verdict] = fake_body("request_changes")
+    if verdict == "boom_sweep":
+        gr._render = boom_render
+
+    def sweep_mark():
+        print("[정리 표지] 보존 기한 정리를 불렀다")
+    gr._sweep_old_results = sweep_mark
+if verdict in ("copy_fail_only", "timeout_copy_fail"):
+    # [1.11.2 27회차 적대적 렌즈 low · 사용자 결정 26.12.07] `--out` 에는 쓰고 결과 폴더 사본만 실패한다(중단 없이) — 판정(지적)과
+    #   리뷰가 수행되지 않은 결과(시간 초과).
+    special[verdict] = fake_timeout if verdict == "timeout_copy_fail" else fake_body("request_changes")
+    gr._copy_to_result_dir = lambda payload, sweep=True: False
+if verdict in ("copy_note_stop", "copy_fail_sweep_stop", "copy_note_boom"):
+    # [1.11.2 5회차 상태 렌즈 low] `--out` 에 판정을 쓴 뒤 결과 폴더 사본이 실패하고, 그 안내 줄을 찍는 도중(copy_note_stop) ·
+    #   보존 기한 정리 도중(copy_fail_sweep_stop) SIGTERM 이 온다 — 이미 쓴 `--out` 판정을 response_lost 로 덮지 않고(처음엔 안내
+    #   줄이 결과 표시보다 먼저였다), 정리 도중의 중단에도 사본 실패 안내는 화면에 남는다(5회차 적대적 렌즈 질문).
+    # [1.11.2 6회차 배선 · 적대적 렌즈 low] 안내 줄에서 끊겨도 중단 · 오류 안내가 그 줄을 다시 찍는다 — 그래서 한 번만 끊는다
+    #   (실제 신호 · 닫힌 파이프처럼 그 순간에만). copy_note_boom: 같은 자리의 예외(예외 갈래).
+    import signal as _sig4
+    special[verdict] = fake_body("request_changes")
+    gr._copy_to_result_dir = lambda payload, sweep=True: False
+    if verdict in ("copy_note_stop", "copy_note_boom"):
+        real_print4 = gr._safe_print
+        fired4 = []
+
+        def stop_on_note(text):
+            if text == gr._COPY_FAILED_NOTE and not fired4:
+                fired4.append(1)
+                if verdict == "copy_note_boom":
+                    raise RuntimeError("테스트: 사본 실패 안내에서 터짐")
+                raise gr._Interrupted(_sig4.SIGTERM)
+            return real_print4(text)
+        gr._safe_print = stop_on_note
+    else:
+        def stop_in_sweep():
+            raise gr._Interrupted(_sig4.SIGTERM)
+        gr._sweep_old_results = stop_in_sweep
+
+if verdict in ("timeout_sweep_stop", "timeout_saveline_boom"):
+    # [1.11.2 7회차 일반 · 적대적 렌즈 low] 리뷰가 수행되지 않은 결과(시간 초과)를 남긴 뒤의 중단 · 예외 — 덮지 않지만 "결과를 이미
+    #   남겼다"(SKILL.md 가 "남긴 판정이 유효하다" 로 읽는 줄)로 말하지 않는다.
+    import signal as _sig5
+    special[verdict] = fake_timeout
+    if verdict == "timeout_sweep_stop":
+        fired5 = []
+        real_sweep5 = gr._sweep_old_results
+
+        def sweep_stop5():
+            if not fired5:
+                fired5.append(1)
+                raise gr._Interrupted(_sig5.SIGTERM)
+            return real_sweep5()
+        gr._sweep_old_results = sweep_stop5
+    else:
+        real_print5 = gr._safe_print
+
+        def picky5(text):
+            if str(text).startswith("결과 저장:"):
+                raise BrokenPipeError(32, "테스트: 닫힌 파이프")
+            return real_print5(text)
+        gr._safe_print = picky5
+if verdict in ("timeout_copy_stop", "copy_sigterm"):
+    # [1.11.2 10회차 적대적 렌즈 low] `--out` 을 쓴 뒤 결과 폴더 사본을 쓰는 도중 SIGTERM 이 온다(첫 사본에서 한 번만).
+    #   timeout_copy_stop: 응답이 없는 결과(시간 초과)는 이미 쓴 `--out` 을 interrupted 로 덮지 않는다 — 처음엔 두 표시가 모두
+    #   꺼져 있어 덮었다. copy_sigterm: 응답이 있는 결과는 맞바꿈 그대로 response_lost 로 남아 게이트가 막는다(6회차 사용자 결정).
+    import signal as _sig6
+    special[verdict] = fake_timeout if verdict == "timeout_copy_stop" else fake_body("request_changes")
+    real_copy6 = gr._copy_to_result_dir
+    fired6 = []
+
+    def copy_stop6(payload, *a, **k):
+        if not fired6:
+            fired6.append(1)
+            raise gr._Interrupted(_sig6.SIGTERM)
+        return real_copy6(payload, *a, **k)
+    gr._copy_to_result_dir = copy_stop6
+if verdict in ("classify_sigterm", "unclassified_wait_sigint"):
+    # [1.11.2 13회차 적대적 렌즈 질문 · 사용자 결정 26.12.01] agy 가 응답을 돌려준 뒤 분류(`_classify_run`)가 끝나기 전의 중단.
+    #   classify_sigterm: 분류 도중 SIGTERM — 응답이 있으니 response_lost 로 남아 게이트가 막는다(처음엔 분류 뒤에 응답 표시를
+    #   켜 interrupted 로 남았다). unclassified_wait_sigint: 분류가 ok 가 아니면(여기서는 빈 응답으로 분류) 표시를 끈다 — 그 뒤
+    #   텍스트 재시도를 기다리는 동안의 Ctrl+C 는 응답 전 중단과 같은 interrupted 다.
+    import signal as _sig7
+    special[verdict] = fake_wrapped("request_changes", 4321) if verdict == "classify_sigterm" else fake_body("request_changes")
+    real_classify7 = gr._classify_run
+    fired7 = []
+
+    def classify7(run_, structured):
+        if not fired7:
+            fired7.append(1)
+            if verdict == "classify_sigterm":
+                raise gr._Interrupted(_sig7.SIGTERM)
+            return "empty", "", "테스트: 빈 응답으로 분류"
+        return real_classify7(run_, structured)
+    gr._classify_run = classify7
+    if verdict == "unclassified_wait_sigint":
+        def retry_wait7(*a, **k):
+            raise KeyboardInterrupt
+        gr._recover_empty_response = retry_wait7
+run_agy8 = None
+if verdict in ("standin_classify_sigterm", "standin_unclassified_wait_sigint",
+               "text_classify_sigterm", "text_unclassified_sigint"):
+    # [1.11.2 14회차 테스트 · 배선 · 적대적 렌즈 · 사용자 결정 26.12.02] 13회차의 분류 앞 응답 표시를 다른 두 길에서도 고정한다.
+    #   standin_*: 기본 모델이 없어(model_unavailable) 대체 주 모델로 다시 요청한 응답 — 두 번째 `_hold_response` 만 표시를 켠다
+    #   (처음엔 두 길이 함께 쓰던 분류 뒤 대입이 덮어, 그 대입을 등가로 뺀 뒤로는 아무 검사도 이 자리를 지키지 않았다).
+    #   text_*: 구조화 응답이 비어 텍스트 재시도로 받은 원문 — 분류 전에 알리고, `ok` 가 아니면 거둔다(처음엔 분류 뒤에 알렸다).
+    #   분류 도중 SIGTERM 은 response_lost(게이트가 막는다) · 분류가 ok 가 아닌 뒤의 Ctrl+C 는 비수행(interrupted)이다.
+    import signal as _sig8
+    standin8 = verdict.startswith("standin_")
+    if standin8:
+        nomodel8 = 'invalid model selection (--model "x"): model x is not recognized as a known model'
+        invokes8 = []
+
+        def invoke8(agy, model, args, root_, schema_path, prompt):
+            invokes8.append(model)
+            if len(invokes8) == 1:
+                return gr._AgyRun(1, stdout=json.dumps({"status": "ERROR", "error": nomodel8, "response": ""}),
+                                  stderr="error: " + nomodel8)
+            # [1.11.2 16회차 테스트 렌즈 low] 실제 agy 래퍼 꼴(usage 포함)이다 — 보충된 호출에 이 usage 가 실려야 한다.
+            return fake_wrapped("request_changes", 4322)(agy, model, args, root_, schema_path, prompt)
+        special[verdict] = invoke8
+    else:
+        special[verdict] = lambda *a, **k: gr._AgyRun(0, stdout="")
+        gr._probe_alive = lambda *a, **k: (True, gr._AgyRun(0, stdout="OK"))
+        run_agy8 = lambda *a, **k: gr._AgyRun(0, stdout="판정: request_changes\n요약: t\n")
+    real_classify8 = gr._classify_run
+    fired8 = []
+
+    def classify8(run_, structured):
+        # 대체 모델의 응답(구조화) · 텍스트 재시도의 원문(비구조화)을 분류할 때 한 번만 끼어든다 — 내용으로 가린다.
+        #   대체 모델의 응답은 래퍼 안의 문자열이라 `"verdict"` 의 따옴표가 이스케이프된다 — 낱말로 가린다(첫 응답에는 없다).
+        target = ("verdict" in (run_.stdout or "")) if standin8 else (not structured and run_.rc == 0)
+        if target and not fired8:
+            fired8.append(1)
+            if verdict.endswith("_classify_sigterm"):
+                raise gr._Interrupted(_sig8.SIGTERM)
+            return "empty", "", "테스트: 빈 응답으로 분류"
+        return real_classify8(run_, structured)
+    gr._classify_run = classify8
+    if verdict == "standin_unclassified_wait_sigint":
+        def retry_wait8(*a, **k):
+            raise KeyboardInterrupt
+        gr._recover_empty_response = retry_wait8
+    if verdict == "text_unclassified_sigint":
+        # 분류가 ok 가 아니라고 끝난 직후, 텍스트 재시도의 안내 줄에서 Ctrl+C 가 온다.
+        real_print8 = gr._safe_print
+
+        def print8(text):
+            if str(text).startswith("   텍스트 재시도:"):
+                raise KeyboardInterrupt
+            return real_print8(text)
+        gr._safe_print = print8
+if verdict in ("rc1_classify_sigterm", "text_rc1_classify_sigterm"):
+    # [1.11.2 22회차 테스트 렌즈 low · 사용자 결정 26.12.04] 분류 전 응답 표시는 agy 가 rc 0 으로 끝났을 때만 켠다 — rc 1(쿼터 오류
+    #   출력 등)을 분류하는 도중의 중단은 응답 전 중단과 같은 interrupted 다. response_lost 로 남으면 같은 내용의 렌즈 리뷰가 막히고,
+    #   쿼터가 풀리기 전에는 Gemini 로도 지우지 못한다. rc1_*: 구조화 호출 · text_rc1_*: 텍스트 재시도의 원문. 처음엔 rc 0 응답만
+    #   지나, 두 자리(`_hold_response` · `_retry_as_text`)의 rc 조건을 지워도 초록이었다.
+    import signal as _sig9
+    if verdict == "rc1_classify_sigterm":
+        quota9 = json.dumps({"status": "ERROR", "error": "RESOURCE_EXHAUSTED: quota exceeded. Resets in 3h0m0s",
+                             "response": ""})
+        special[verdict] = lambda *a, **k: gr._AgyRun(1, stdout=quota9)
+    else:
+        special[verdict] = lambda *a, **k: gr._AgyRun(0, stdout="")
+        gr._probe_alive = lambda *a, **k: (True, gr._AgyRun(0, stdout="OK"))
+        run_agy8 = lambda *a, **k: gr._AgyRun(1, stdout="오류: 텍스트 재시도가 실패했다\n")
+    real_classify9 = gr._classify_run
+    fired9 = []
+
+    def classify9(run_, structured):
+        target = (run_.rc == 1) if verdict == "rc1_classify_sigterm" else (not structured)
+        if target and not fired9:
+            fired9.append(1)
+            raise gr._Interrupted(_sig9.SIGTERM)
+        return real_classify9(run_, structured)
+    gr._classify_run = classify9
+if verdict in ("late_signal_boom", "late_signal_sigterm"):
+    # [1.11.2 23회차 적대적 렌즈 low · 사용자 결정 26.12.05] 중단 · 예외 갈래에 들어간 **직후**(첫 `suppress()` 가 신호를 막기 전)에
+    #   처리된 신호 — C 호출 도중 도착해 처리가 미뤄진 신호가 갈래의 첫 검사점에서 처리기를 탄 것과 같다(첫 `suppress()` 호출이
+    #   신호를 올린다). late_signal_boom: 응답 뒤 내부 오류 갈래에 SIGTERM · late_signal_sigterm: 응답 뒤 SIGTERM 갈래에 Ctrl+C.
+    #   처음엔 그 신호가 갈래 밖으로 빠져 아무 기록도 남지 않았다(게이트가 앞선 렌즈 기록으로 열었다).
+    import signal as _sig10
+    special[verdict] = fake_body("request_changes")
+    if verdict == "late_signal_boom":
+        gr._render = boom_render
+    else:
+        def stop_render10(p):
+            raise gr._Interrupted(_sig10.SIGTERM)
+        gr._render = stop_render10
+    real_install10 = gr._install_signal_handlers
+
+    def install10():
+        restore_, suppress_ = real_install10()
+        fired10 = []
+
+        def suppress_late():
+            if not fired10:
+                fired10.append(1)
+                if verdict == "late_signal_boom":
+                    raise gr._Interrupted(_sig10.SIGTERM)
+                raise KeyboardInterrupt
+            return suppress_()
+        return restore_, suppress_late
+    gr._install_signal_handlers = install10
+    # [1.11.2 24회차 테스트 렌즈 low · 사용자 결정 26.12.06] response_lost 를 쓰는 도중 Ctrl+C 가 온다 — 이 시나리오에서 SIGINT 를
+    #   무시로 바꾸는 곳은 바깥 갈래의 `suppress()` 하나뿐이다(가짜 첫 호출은 실제 suppress 를 부르지 않는다). 처음엔 그 줄을 지워도
+    #   초록이었다.
+    real_write10 = gr._write_out
+
+    def ctrl_c_while_recording(out_path, payload, *a, **k):
+        if (payload.get("_meta") or {}).get("mode") == "response_lost" \
+                and _sig10.getsignal(_sig10.SIGINT) is not _sig10.SIG_IGN:
+            raise KeyboardInterrupt
+        return real_write10(out_path, payload, *a, **k)
+    gr._write_out = ctrl_c_while_recording
+if verdict in ("shared_approve", "shared_boom_render", "shared_sweep_sigterm"):
+    # [1.11.2 24회차 호환성 렌즈 low · 사용자 결정 26.12.06] Windows 에서 %LOCALAPPDATA% 가 없으면 결과 폴더가 공유 임시 폴더
+    #   (shared)다 — 결과는 써지지만 게이트가 믿지 않는다. 원인을 링크 · 소유자가 아니라 그 환경 변수로 알린다.
+    # [25회차 일반 · 호환성 · 배선 렌즈 low · 사용자 결정 26.12.07] 같은 상태의 응답 뒤 내부 오류(shared_boom_render)와 결과 표시
+    #   뒤 중단(shared_sweep_sigterm: 판정을 쓴 뒤 보존 기한 정리 도중 SIGTERM)도 원인을 알리고, '--stats 가 보지 못한다' 고
+    #   말하지 않는다(`--stats` 는 공유 폴더를 읽는다).
+    import os as _os11
+    special[verdict] = fake_body("approve")
+    shared11 = _os11.path.abspath(_os11.path.join(".git", "gr-shared-results"))
+    _os11.makedirs(shared11, exist_ok=True)
+    gr._state_dir = lambda create=False: (shared11, "shared")
+    if verdict == "shared_boom_render":
+        gr._render = boom_render
+    if verdict == "shared_sweep_sigterm":
+        import signal as _sig11
+        real_sweep11 = gr._sweep_old_results
+        fired11 = []
+
+        def sweep_then_stop11():
+            if not fired11:
+                fired11.append(1)
+                raise gr._Interrupted(_sig11.SIGTERM)
+            return real_sweep11()
+        gr._sweep_old_results = sweep_then_stop11
 
 gr._find_agy = lambda *a, **k: "agy"
 gr._invoke_schema = special.get(verdict) or {"quota": fake_quota, "timeout": fake_timeout,
                                              "boom": fake_boom}.get(verdict, fake_invoke)
 # 쿼터 조회 · 생존 확인이 **진짜 agy** 를 부르지 않게 한다(개발 기기에는 agy 가 있다).
-gr._run_agy = lambda *a, **k: gr._AgyRun(None, error="테스트: agy 를 부르지 않는다")
+gr._run_agy = run_agy8 or (lambda *a, **k: gr._AgyRun(None, error="테스트: agy 를 부르지 않는다"))
 sys.exit(gr.main(sys.argv[3:] or ["--staged"]))
 '''
 
@@ -4347,9 +6506,13 @@ def _check_gate_fallback_record(gr):
         proc = subprocess.run([sys.executable, "-c", _CHILD_RECORD_NO_WRITE, os.path.abspath(_TARGET),
                                "--staged", "--record-fallback", "--reviewer", "x", "--summary", "y"],
                               cwd=repo, env=env, capture_output=True, timeout=120, check=False)
-        yield (None if proc.returncode == 2 and names and names[0] in prepared_files() else
-               "결과 폴더에 못 쓴 렌즈 리뷰 기록: exit %d · 남은 준비 %r (기대 2 · 준비 유지)"
-               % (proc.returncode, prepared_files()))
+        # [1.11.2 21회차 테스트 렌즈 low] 렌즈 기록은 Gemini 응답이 아니다 — '결과 폴더에 이 판정을 남기지 못했다' 줄을 찍지 않는다.
+        #   처음엔 표준 출력을 보지 않아, 그 줄의 mode 조건을 지워도 초록이었다(먼저 '결과를 쓰지 못했다' 로 출력을 읽었는지 본다).
+        rec_out = proc.stdout.decode("utf-8", "replace")
+        yield (None if proc.returncode == 2 and names and names[0] in prepared_files() and "결과를 쓰지 못했다" in rec_out
+               and "Gemini 는 응답했지만 게이트" not in rec_out else
+               "결과 폴더에 못 쓴 렌즈 리뷰 기록: exit %d · 남은 준비 %r (기대 2 · 준비 유지 · 판정 안내 없음): %s"
+               % (proc.returncode, prepared_files(), rec_out[-240:]))
         rc, out = record()
         yield (None if rc == 0 else
                "렌즈 리뷰 기록 [수행되지 않은 뒤]: exit %d (기대 0): %s" % (rc, out[-200:]))
@@ -4488,13 +6651,22 @@ def _check_gate_fallback_record(gr):
 
 
 def _review_runner(cwd, env):
-    """`_CHILD_GATE_REVIEW`(가짜 agy 판정) · 실제 스크립트를 `cwd` 에서 돌리는 함수. 반환 `(종료 코드, stdout)`."""
-    def run(argv, child=True):
+    """`_CHILD_GATE_REVIEW`(가짜 agy 판정) · 실제 스크립트를 `cwd` 에서 돌리는 함수. 반환 `(종료 코드, stdout)`.
+
+    `with_err` 면 stdout 뒤에 stderr(traceback)를 붙인다(1.11.2 2회차 테스트 렌즈 low).
+    """
+    def run(argv, child=True, with_err=False):
+        # ⛔ [1.11.2 — 26.11.22 사고의 실제 경로] TMPDIR 이 사라진 채 자식을 띄우면 tempfile 이 조용히 /tmp 로 물러나, 정리
+        #   경로의 조부모가 `/` 가 된다(조부모 삭제 변이 아래에서 rmtree('/')). 없으면 띄우지 않는다.
+        tmp_env = (env or {}).get("TMPDIR")
+        if tmp_env and not os.path.isdir(tmp_env):
+            raise RuntimeError("TMPDIR(%s) 이 없다 — 자식의 tempfile 이 /tmp 로 물러나면 정리 경로의 조부모가 / 가 된다" % tmp_env)
         cmd = ([sys.executable, "-c", _CHILD_GATE_REVIEW, os.path.abspath(_TARGET)] if child
                else [sys.executable, os.path.abspath(_TARGET)])
         proc = subprocess.run(cmd + list(argv), cwd=cwd, env=env, capture_output=True, timeout=120,
                               check=False)
-        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+        text = proc.stdout.decode("utf-8", "replace")
+        return proc.returncode, text + (proc.stderr.decode("utf-8", "replace") if with_err else "")
     return run
 
 
@@ -4563,6 +6735,10 @@ def _check_out_copies_to_result_dir(gr):
         got = copies(sha)
         yield (None if rc == 1 and 1 in got else
                "internal_error 의 --out 사본이 결과 폴더에 없다: exit %d · 사본 %r: %s" % (rc, got, text[-200:]))
+        # [1.11.2 6회차 테스트 렌즈 low] `--out` 에 쓴 실행은 "--out 에는 쓰지 못했다" 고 말하지 않는다 — 쓰지 못한 쪽만 시험해,
+        #   `written is None` 조건이 빠져도 초록이었다.
+        yield (None if "에는 쓰지 못했다" not in text else
+               "--out 에 쓴 내부 오류 실행이 '--out 에는 쓰지 못했다' 를 찍는다: %s" % text[-300:])
         rc, _text = run(["quota", "--staged"])
         rc2, text = run(["--staged", "--prepare-fallback"], child=False)
         yield (None if rc == 4 and rc2 == 2 and "덮을 수 없다" in text else
@@ -4583,13 +6759,81 @@ def _check_out_copies_to_result_dir(gr):
             run2 = _review_runner(repo, env2)
             rc, text = run2(["approve", "--staged", "--out", os.path.join(sandbox, "o4.json")])
             leaked = [n for n in os.listdir(tmp) if n.startswith("gemini_review_out_")] + os.listdir(elsewhere)
-            yield (None if rc == 0 and "사본을 남기지 못했다" in text and not leaked else
-                   "믿을 수 없는 결과 폴더에서 --out 사본이 새거나 경고가 없다: exit %d · 남은 것 %r: %s"
+            # [1.11.2 27회차 적대적 렌즈 low · 사용자 결정 26.12.07] 사본이 빠진 Gemini 응답의 게이트 안내는 원인(게이트가 결과 폴더를
+            #   믿지 않아 막는다)이다 — '앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다' 가 아니다.
+            # [1.11.2 32회차 테스트 렌즈 low · 사용자 결정 26.12.08] SKILL.md 가 인용한 '게이트는 … 커밋을 막는다' 꼴(안내 머리)까지 본다.
+            yield (None if rc == 0 and "사본을 남기지 못했다" in text and not leaked
+                   and "게이트는 결과 폴더를 믿을 수 없어 커밋을 막는다" in text and "앞선 렌즈 기록이 있으면" not in text else
+                   "믿을 수 없는 결과 폴더에서 --out 사본이 새거나 경고가 없다(원인 안내 포함): exit %d · 남은 것 %r: %s"
                    % (rc, leaked, text[-240:]))
             # [2회차 적대적 렌즈 low] 내부 오류 경로도 같은 경고를 낸다.
             rc, text = run2(["boom", "--staged", "--out", os.path.join(sandbox, "o5.json")])
-            yield (None if rc == 1 and "사본을 남기지 못했다" in text else
-                   "internal_error 의 --out 사본을 남기지 못했는데 경고가 없다: exit %d: %s" % (rc, text[-240:]))
+            # [1.11.2 24회차 배선 렌즈 low · 사용자 결정 26.12.06] --out 에는 썼으니 '결과도 남기지 못했다' 고 말하지 않는다.
+            yield (None if rc == 1 and "사본을 남기지 못했다" in text and "결과도 남기지 못했다" not in text else
+                   "internal_error 의 --out 사본을 남기지 못했는데 경고가 없거나 '결과도 남기지 못했다' 로 안내한다: exit %d: %s"
+                   % (rc, text[-240:]))
+            # [1.11.2 21회차 일반 · 배선 · 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 없이 받은 판정이 믿을 수 없는 결과 폴더 때문에
+            #   임시 폴더로 가면 게이트가 보지 못한다 — 2 다. 처음엔 쓰기는 성공이라 승인이 0 이었다. 판정이 없는 결과는 그대로다.
+            rc, text = run2(["approve", "--staged"])
+            # [1.11.2 31회차 테스트 렌즈 low · 사용자 결정 26.12.08] 첫 줄의 원래 종료코드(승인 0)도 본다.
+            yield (None if rc == 2 and "게이트가 읽는 결과 폴더에 남기지 못했다" in text and "결과 폴더에 이 판정을" in text
+                   and "종료코드 0 대신 2 로 끝낸다" in text and "믿을 수 없어 커밋을 막는다" in text else
+                   "믿을 수 없는 결과 폴더(임시 폴더 대체)의 --out 없는 판정이 2 로 끝나지 않았다: exit %d: %s" % (rc, text[-300:]))
+            rc, text = run2(["timeout", "--staged"])
+            yield (None if rc == 4 and "게이트가 읽는 결과 폴더" not in text else
+                   "믿을 수 없는 결과 폴더의 시간 초과가 원래 코드(4)로 끝나지 않았다: exit %d: %s" % (rc, text[-300:]))
+            # [1.11.2 22회차 적대적 렌즈 low · 사용자 결정 26.12.04] 응답 뒤 내부 오류의 `--out` 없는 기록도 임시 폴더로 가면 게이트가
+            #   보지 못한다 — '남겼다 · 덮을 수 없다' 가 아니라 '그 사실도 결과 폴더에 남기지 못했다 · 커밋하지 말 것' 이다. 처음엔
+            #   쓰기 성공만 봐, 결과 폴더를 고친 뒤 렌즈 기록이 그 응답을 모른 채 커밋을 열 수 있었다.
+            #   중단 · 예외 갈래를 지나므로 임시 폴더를 카나리로 가둔다(`_nested_tmp` — 파괴형 변이 「중단 정리가 임시 폴더의 조부모를
+            #   지움」 아래에서도 이 시험의 폴더 밖을 지우지 않고, 지우면 드러난다).
+            #   [1.11.2 26회차 상태 렌즈 low · 사용자 결정 26.12.07] 시나리오마다 새 가둠이다(`run_sig` 와 같은 규칙). 처음엔 넷이 가둠
+            #   하나를 함께 써, 파괴형 변이 아래에서 앞 시나리오의 정리가 그 가둠을 지우면 다음 시나리오가 둘째 겹 가드(`_review_runner`
+            #   의 TMPDIR 확인)의 예외로 끝나 이 검사가 자기 카나리 판정을 내지 못했다(26.11.22 사고 경로: 시나리오 넷이 가둠 하나를 썼다).
+            jails3 = []
+
+            def run3(argv):
+                tmp_, missing_ = _nested_tmp(os.path.join(sandbox, "sig-link-%d" % len(jails3)))
+                jails3.append(missing_)
+                return _review_runner(repo, dict(env2, TMPDIR=tmp_, TEMP=tmp_, TMP=tmp_))(argv)
+            # [1.11.2 23회차 테스트 렌즈 low · 사용자 결정 26.12.05] 응답 전 내부 오류는 게이트가 쓰지 않는 결과라 쓰기만 본다 — 임시 폴더에
+            #   남겼으면 '결과도 남기지 못했다' 고 말하지 않는다(그 줄과 '결과 저장: <임시 경로>' 가 서로 어긋났다).
+            rc, text = run3(["boom", "--staged"])
+            yield (None if rc == 1 and "결과도 남기지 못했다" not in text and "결과 저장:" in text else
+                   "믿을 수 없는 결과 폴더의 응답 전 내부 오류가 임시 폴더에 남기고도 '결과도 남기지 못했다' 로 안내한다: exit %d: %s"
+                   % (rc, text[-300:]))
+            rc, text = run3(["boom_sweep", "--staged"])
+            yield (None if rc == 1 and "그 사실도 결과 폴더에 남기지 못했다" in text and "덮을 수 없다" not in text else
+                   "믿을 수 없는 결과 폴더의 응답 뒤 내부 오류가 '남겼다 · 덮을 수 없다' 로 안내한다: exit %d: %s"
+                   % (rc, text[-300:]))
+            # [1.11.2 25회차 일반 · 호환성 렌즈 low · 사용자 결정 26.12.07] 그때 게이트는 결과 폴더를 믿지 않아 모든 커밋을 막는다 —
+            #   '앞선 렌즈 기록이 있으면 커밋이 열린다' 가 아니라 그 원인(링크 · 소유자)을 알린다.
+            yield (None if rc == 1 and "믿을 수 없어 커밋을 막는다" in text and "커밋이 열린다" not in text else
+                   "믿을 수 없는 결과 폴더의 응답 뒤 내부 오류가 원인(게이트가 결과 폴더를 믿지 않는다)을 알리지 않는다: exit %d: %s"
+                   % (rc, text[-300:]))
+            # [1.11.2 26회차 테스트 렌즈 low · 사용자 결정 26.12.07] 믿을 수 없는 결과 폴더에서 (임시 폴더) 쓰기까지 실패해도 원인은
+            #   게이트가 결과 폴더를 믿지 않는다는 것이다 — '앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다' 가 아니다. 처음엔 이
+            #   갈래를 지나는 시나리오가 없어(쓰기 실패 시나리오는 모두 믿을 수 있는 폴더) 24회차 꼴(`written is None` 으로 가르기)로
+            #   되돌려도 초록이었다.
+            rc, text = run3(["resdir_fail_approve", "--staged"])
+            yield (None if rc == 2 and "결과를 쓰지 못했다" in text and "믿을 수 없어 커밋을 막는다" in text
+                   and "앞선 렌즈 기록이 있으면" not in text else
+                   "믿을 수 없는 결과 폴더에서 쓰기까지 실패한 --out 없는 판정이 원인(게이트가 결과 폴더를 믿지 않는다)을 알리지 "
+                   "않는다: exit %d: %s" % (rc, text[-300:]))
+            # [22회차 일반 · 상태 · 적대적 렌즈 질문] 임시 폴더에 남긴 결과의 결과 표시 뒤 중단도 '게이트가 보지 못한다' 를 다시 알린다
+            #   — 판정(sweep_sigterm: 승인)과 판정이 아닌 결과(timeout_sweep_stop: 시간 초과) 모두.
+            #   [25회차 배선 렌즈 low] 사본 실패 줄이 아니라 '게이트가 읽는 결과 폴더가 아닌 곳' 과 원인 안내다.
+            for name_ in ("sweep_sigterm", "timeout_sweep_stop"):
+                rc, text = run3([name_, "--staged"])
+                yield (None if rc == 143 and "이미 남겼다" in text and "게이트가 읽는 결과 폴더가 아닌 곳" in text
+                       and "믿을 수 없어 커밋을 막는다" in text else
+                       "믿을 수 없는 결과 폴더의 결과 표시 뒤 중단이 '게이트가 보지 못한다' 를 알리지 않는다[%s]: exit %d: %s"
+                       % (name_, rc, text[-300:]))
+            # [1.11.2 28회차 테스트 렌즈 low · 사용자 결정 26.12.07] '카나리가 사라지면 빨강' 갈래는 마지막 가둠의 카나리 하나만
+            #   지우는 변이가 증명한다(파괴형 변이의 기대 문구는 앞쪽 검사가 먼저 낸다).
+            gone3 = [c for missing_ in jails3 for c in missing_()]
+            yield (None if not gone3 else
+                   "믿을 수 없는 결과 폴더의 중단 · 예외: 정리가 임시 폴더의 상위를 지움(카나리 사라짐: %s)" % ", ".join(gone3))
     finally:
         _rmtree_sandbox(sandbox, sandbox)
 
@@ -4907,6 +7151,98 @@ def _check_lens_selection(gr):
     skill = _read_text(_SKILL_MD)
     yield (None if "Gemini 전송에만" not in skill else
            "SKILL.md 가 민감 경로 가드를 Gemini 전송에만 걸린다고 적는다(렌즈 리뷰에도 걸린다)")
+    # [1.11.2 6회차 배선 렌즈 low] SKILL.md 는 종료 코드가 같은 실행(130 · 143 · 2)을 화면의 줄로 가르라고 한다 — 인용한 줄이
+    #   스크립트가 실제로 찍는 글귀와 같아야 한다. 화면 쪽은 시나리오 시험이 고정하지만, 문서 쪽 인용은 읽는 검사가 없어 다듬거나
+    #   병합으로 덮여도 초록이었다(에이전트가 그 줄을 화면에서 찾지 못하면 다른 갈래로 읽는다).
+    # ⛔ [1.11.2 7회차 테스트 렌즈 low] 스크립트 쪽은 **화면에 찍는 문자열**(`_safe_print` 인자 안의 문자열 상수 · 그 인자로 넘기는
+    #   모듈 상수)만 본다. 처음엔 파일 전체에서 찾아, 같은 글귀가 주석 · `_EXIT_TABLE` 에도 있는 두 줄은 실제 출력이 바뀌어도 초록이었다.
+    #   인용은 여는 백틱부터 적는다(닫는 백틱까지 적은 것은 줄 전체 인용이다).
+    tree = ast.parse(_read_text(gr.__file__))
+
+    def _strings(node):
+        return [c.value if isinstance(c, ast.Constant) else getattr(c, "s", None)
+                for c in ast.walk(node)
+                if (isinstance(c, ast.Constant) and isinstance(c.value, str)) or type(c).__name__ == "Str"]
+    named = {n.targets[0].id: n.value for n in tree.body
+             if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+    printed = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_safe_print":
+            for arg in node.args:
+                printed += _strings(arg)
+                printed += [t for n in ast.walk(arg) if isinstance(n, ast.Name) and n.id in named
+                            for t in _strings(named[n.id])]
+    quoted = ("`Gemini 가 응답한 뒤 결과를 쓰기 전이라 판정을 남기지 못했다`", "`그 사실도 결과 폴더에 남기지 못했다`",
+              "`결과를 이미 남겼다`", "`결과 폴더에 사본을 남기지 못했다`", "`결과 폴더에는 사본을 남겼다`",
+              "`리뷰가 수행되지 않은 결과다`", "`리뷰가 수행되지 않은 결과(",
+              # [1.11.2 12회차 배선 렌즈 low] 1.11.2 가 더한 인용인데 이 목록에 없어 문서 쪽이 고정되지 않았다. 문서의 N 은 화면의 %d 다.
+              "`⚠ 준비 폴더에 다른 내용으로 준비한 diff N개가 남아 있다`",
+              # [1.11.2 24회차 테스트 렌즈 low] 23회차가 더한 인용 — 에이전트가 판정이 든 임시 · 공유 폴더 파일을 이 줄에서 찾는다.
+              "`덮지 않는다:`",
+              # [1.11.2 25회차 배선 렌즈 low] 임시 · 공유 폴더에 남긴 결과의 중단 안내(`_UNSEEN_NOTE`) — 사본 실패 줄과 가른다.
+              "`게이트가 읽는 결과 폴더가 아닌 곳`",
+              # [1.11.2 28회차 배선 · 테스트 렌즈 low · 사용자 결정 26.12.07] 27회차가 더한 인용(`_PRIOR_LENS_NOTE`) — 에이전트가
+              #   --out 사본 실패 뒤 이 줄로 게이트가 앞선 렌즈 기록으로 연다는 것을 안다. 시나리오는 화면 쪽만 부분 문자열로 본다.
+              "`같은 내용의 앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다`")
+    off = [q for q in quoted
+           if q not in skill or not any(q.strip("`").replace("N개", "%d개") in t for t in printed)]
+    yield (None if not off else
+           "SKILL.md 가 인용한 화면 줄이 문서나 스크립트 출력에 없다(둘이 어긋났다): %s" % off)
+    # [1.11.2 32회차 테스트 렌즈 low · 사용자 결정 26.12.08] 작은따옴표 · 말줄임표로 인용한 '게이트는 … 커밋을 막는다' 는 위 백틱 인용
+    #   목록에 들지 않아 문서 쪽을 읽는 검사가 없었다. 문서 세 곳에 그 인용이 있고, 믿을 수 없는 결과 폴더 안내
+    #   (`_distrusted_dir_hint` 의 두 반환 글귀 — 공유 폴더 · 링크 · 소유자)가 모두 '게이트는 ' 으로 시작해 '커밋을 막는다' 를 담는지 본다.
+    hint_fn = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_distrusted_dir_hint"]
+    hints = ["".join(_strings(r.value)) for f in hint_fn for r in ast.walk(f) if isinstance(r, ast.Return) and r.value is not None]
+    hints = [h for h in hints if h]
+    bad_hints = [h[:40] for h in hints if not (h.startswith("게이트는 ") and "커밋을 막는다" in h)]
+    doc_quotes = skill.count("'게이트는 … 커밋을 막는다'")
+    yield (None if doc_quotes >= 3 and len(hints) == 2 and not bad_hints else
+           "SKILL.md 의 '게이트는 … 커밋을 막는다' 인용(%d곳, 기대 3곳 이상)과 믿을 수 없는 결과 폴더 안내(%d개, 기대 2개 · "
+           "어긋난 것 %r)가 맞지 않는다" % (doc_quotes, len(hints), bad_hints))
+    # [1.11.2 12회차 테스트 렌즈 low] README 종료 코드 표와 `--help` 표(_EXIT_TABLE)도 같은 화면 줄을 인용한다. 처음엔 숫자만
+    #   대조해, 두 표의 인용이 빠지거나 낡아도 초록이었다 — 같은 exit 143 을 README · --help 는 "리뷰가 안 된 것" 으로, SKILL.md 는
+    #   "남긴 판정이 유효" 로 읽게 된다. 행마다 있어야 할 인용과, 인용한 글귀가 실제로 찍히는지를 본다.
+    readme = _read_text(_README)
+
+    def readme_row(code):
+        m = re.search(r"^\|\s*`%s`[^\n]*$" % code, readme, re.M)
+        return m.group(0) if m else ""
+
+    def help_row(code):
+        return next((text for key, text in gr._EXIT_TABLE if key.split(" · ")[0] == code), "")
+
+    # [1.11.2 15회차 일반 렌즈 low] 1 행도 비수행 결과의 줄(`리뷰가 수행되지 않은 결과(mode)를 이미 남겼다`)을 인용한다 — 처음엔
+    #   130 행에만 있어, 시간 초과를 남긴 뒤 "결과 저장:" 줄에서 끊긴 exit 1 을 표대로 읽으면 내부 오류로만 분류했다.
+    #   SKILL.md 의 두 행도 같은 인용을 본다(처음엔 README · --help 만 봤다).
+    rows = {"1": ("결과를 이미 남겼다", "리뷰가 수행되지 않은 결과("),
+            "2": ("결과 폴더에는 사본을 남겼다", "리뷰가 수행되지 않은 결과다"),
+            "130": ("결과를 이미 남겼다", "리뷰가 수행되지 않은 결과(")}
+    lost = ["README %s 행 `%s`" % (c, q) for c, qs in sorted(rows.items()) for q in qs if "`" + q not in readme_row(c)]
+    lost += ["--help %s 행 '%s'" % (c, q) for c, qs in sorted(rows.items()) for q in qs if "'" + q not in help_row(c)]
+    skill_rows = {"1": next((line for line in skill.splitlines() if line.startswith("| 1 |")), ""),
+                  "130": next((line for line in skill.splitlines() if line.startswith("| 130 · 143 · 129 |")), "")}
+    lost += ["SKILL.md %s 행 `%s`" % (c, q) for c in sorted(skill_rows) for q in rows[c] if "`" + q not in skill_rows[c]]
+    # [1.11.2 15회차 적대적 렌즈 low · 사용자 결정 26.12.02 "남은 위험으로 문서화"] agy 가 끝난 뒤 응답을 넘겨받기 전의 틈에 든 중단은
+    #   interrupted 로 남는다 — 세 표의 130 행이 그 한계를 적는다("응답 뒤 중단은 response_lost" 만 적으면 과장이다).
+    lost += ["%s 130 행 '넘겨받기 전'" % name for name, row in (("README", readme_row("130")), ("--help", help_row("130")),
+                                                             ("SKILL.md", skill_rows["130"])) if "넘겨받기 전" not in row]
+    yield (None if not lost else "종료 코드 표가 화면 줄 인용을 잃었다: %s" % lost)
+    cited = [q for c in sorted(rows) for q in re.findall(r"`([^`]*(?:남겼다|결과다))`", readme_row(c))]
+    cited += [q for c in sorted(rows) for q in re.findall(r"'([^']+)' 줄", help_row(c))]
+    # mode 자리(`(timeout)` · `(mode)`)는 화면에서 %s 다 — 여는 괄호까지만 맞춘다.
+    stale = [q for q in cited if not any(re.sub(r"\(.*", "(", q) in t for t in printed)]
+    yield (None if cited and not stale else
+           "종료 코드 표가 인용한 화면 줄이 스크립트 출력에 없다(낡았다): %s" % (stale or "인용을 하나도 찾지 못했다"))
+    # [1.11.2 12회차 호환성 렌즈 질문 · 사용자 결정 26.12.01] 129(SIGHUP)는 POSIX 에서만 나온다 — Windows 에서 콘솔을 닫으면
+    #   표에 없는 코드로 끝난다. 세 표가 모두 그렇게 적는다.
+    skill_row = next((line for line in skill.splitlines() if line.startswith("| 130 · 143 · 129 |")), "")
+    no_posix = [name for name, row in (("README", readme_row("130")), ("--help", help_row("130")), ("SKILL.md", skill_row))
+                if "POSIX" not in row]
+    yield (None if not no_posix else "종료 코드 표의 129 행이 POSIX 에서만 나온다고 적지 않는다: %s" % no_posix)
+    # 모으는 쪽이 다시 파일 전체로 넓어지지 않는다 — 주석에만 있는 글귀 · `_EXIT_TABLE` 에만 있는 글귀는 화면 출력이 아니다.
+    leaked = [m for m in ("[1.11.2 6회차 배선 · 적대적 렌즈 low]", "리뷰는 된 것이다") if any(m in t for t in printed)]
+    yield (None if printed and not leaked else
+           "화면 출력 문자열을 모으는 쪽이 주석 · _EXIT_TABLE 까지 모은다(%d개 · 섞인 글귀 %r)" % (len(printed), leaked))
     # [3회차 테스트 · 2회차 보안 렌즈] 기록 예시는 작은따옴표 · 한 줄이다 — 큰따옴표 안의 백틱은 셸이 실행하고, `\` 줄 잇기는
     #   PowerShell 에서 인자로 넘어간다.
     yield (None if '--summary "' not in skill and "--reviewer '" in skill and "--record-lens --reviewer 'claude" in skill
@@ -5294,6 +7630,18 @@ def _check_lens_followups(gr):
         yield (None if rc_op == 2 and "인정하지 않는다" in out_op and "이미 있다" not in out_op else
                "렌즈 기록 [운영자가 렌즈 기록을 끈 뒤 다시]: exit %d (기대 2 · 운영자 거부 · 이미 있다로 빠지지 않는다): %s"
                % (rc_op, out_op[-200:]))
+        # [1.11.2 — 1.11.1 1회차 적대적 렌즈 질문] 다른 내용으로 준비한 diff 가 남아 있으면 "이미 있다" 뒤에 알린다 — 준비한 뒤
+        #   스테이징이 바뀌었거나 준비와 기록의 범위 인자가 다른 경우다(10회차 배선 렌즈 질문: 처음엔 근거를 "`git add` 를 빠뜨림" 으로
+        #   적었으나, 그때는 같은 바이트로 다시 준비돼 남은 준비가 없다). 종료 코드는 그대로 0 이고, 남은 준비가 없으면 알리지 않는다.
+        other_prep = planted("9", 0)
+        rc_left, out_left = lens("--staged", *record)
+        os.unlink(os.path.join(pdir, other_prep))
+        yield (None if rc_left == 0 and "렌즈 리뷰 기록이 이미 있다" in out_left
+               and "다른 내용으로 준비한 diff 1개가 남아 있다" in out_left and "범위 인자가 다르면" in out_left
+               and "스테이징했는지" not in out_left
+               and "다른 내용으로 준비한" not in out else
+               "렌즈 기록 [다른 내용으로 준비한 diff 가 남음]: exit %d (기대 0 · 이미 있다 · 남은 준비 1개 경고 · 남은 준비가 없으면 경고 "
+               "없음): %s / %s" % (rc_left, out_left[-260:], out[-160:]))
         # [2회차 테스트 렌즈 low] "이미 기록돼 있다" 는 게이트처럼 최근 결과 500개 안만 본다 — 더 새 결과 500개 뒤의 기록은 치지 않는다.
         dummies = []
         later = time.time() + 120
@@ -5409,6 +7757,8 @@ def _check_lens_followups(gr):
         rc3, out3 = lens("--base", base, "--discard-lens", "--allow-sensitive")   # [2회차 배선 렌즈 질문] 준비 인자 그대로
         yield (None if rc_a == 9 and rc_b == 9 and "`--base %s --discard-lens`" % base in out and len(first) == 1
                and len(made) == 4 and rc2 == 0 and "지웠다" in out2 and left == [newer] and "1개가 남았다" in out2
+               # [1.11.2 2회차 테스트 렌즈 low] 짝을 찾아 지웠으면 "범위가 바뀌었으면 짝을 찾지 못한다" 안내를 붙이지 않는다.
+               and "짝을 찾지 못한다" not in out2
                and rc3 == 0 and "지울 것이 없다" in out3 and prepared() == [] and result_paths() == before else
                "--discard-lens [범위 리뷰]: 준비 %d · %d · 지우기 전 %r · 지우기 %d → 남은 준비 %r (기대 더 나중 것 %s 하나) · "
                "다시 %d · 결과 파일 %d → %d (기대 9 · 9 · 4개 · 0 · 0 · 그대로 · 민감 경로에 막히지 않는다): %s / %s"
@@ -5453,19 +7803,41 @@ def _check_lens_followups(gr):
                "--discard-lens [경계]: 없는 범위 %d · 빈 범위 %d · 남은 준비 %r · 결과 파일 %d → %d · --lens %d · --stats %d · "
                "--record-lens %d (기대 2 · 0 · 알린 하나 · 그대로 · 2 · 2 · 2): %s / %s"
                % (rc_bad, rc_empty, kept, len(before), len(result_paths()), rc, rc2, rc3, out_bad[-160:], out_empty[-200:]))
+        # [1.11.2 — 1.11.1 1회차 상태 렌즈 질문] 보고한 뒤 커밋해 범위가 바뀌면 짝을 찾지 못한다 — 남은 준비를 이름으로 나열해 준비
+        #   출력의 `diff:` 줄과 맞춰 볼 수 있게 하고, 근거 없이 지우지 않는다. 빈 범위(병합한 뒤)도 같다.
+        #   ⚠ 경로 전체가 아니라 파일 이름으로 본다 — Windows 러너의 임시 폴더는 짧은 이름(RUNNER~1)과 긴 이름이 갈린다.
+        rc_p, out_p = lens("--base", base, "--lens", "--allow-sensitive")
+        mine = prepared()
+        write("d.py", "d = 1\n")
+        git("add", "d.py")
+        git("commit", "-qm", "five")
+        rc_m, out_m = lens("--base", base, "--discard-lens")
+        rc_e, out_e = lens("--base", "HEAD", "--discard-lens")
+        left_m = prepared()
+        for n in mine:
+            os.unlink(os.path.join(pdir, n))
+        yield (None if rc_p == 9 and len(mine) == 1 and mine[0] in out_p and rc_m == 0 and "지울 것이 없다" in out_m
+               and "짝을 찾지 못한다" in out_m and mine[0] in out_m and "분 전)" in out_m
+               and rc_e == 0 and "짝을 찾지 못한다" in out_e and mine[0] in out_e and left_m == mine else
+               "--discard-lens [범위가 바뀐 뒤]: 준비 %d · %r · 지우기 %d · 빈 범위 %d · 남은 준비 %r (기대 9 · 하나 · 0 · 0 · "
+               "그대로 · 둘 다 이름을 나열): %s / %s" % (rc_p, mine, rc_m, rc_e, left_m, out_m[-300:], out_e[-200:]))
 
         # ④ 응답 뒤 내부 오류 — 앞선 렌즈 기록으로 커밋을 열지 않는다.
         write("a.py", "a = 5\n")
         git("add", "a.py")
         lens("--staged", "--lens")
         rc0, _out = lens("--staged", *record)
-        rc, out = run(["render_boom", "--staged"])
+        rc, out = run(["render_boom", "--staged"], with_err=True)
         lost = result_paths("response_lost")
         data = _read_json(lost[-1]) if lost else {}
         rc2, err = _gate_call(gate, repo, "git commit -m x", env)
         rc3, out3 = lens("--staged", "--lens")
         yield (None if rc0 == 0 and rc == 1 and lost and (data.get("_meta") or {}).get("exit_code") == 1
                and "request_changes" in str(data.get("response_excerpt")) and rc2 == 2 and "response_lost" in err
+               # [1.11.2 2회차 테스트 렌즈 low] 예외 갈래는 traceback 과 "그대로 보고할 것" 을 찍는다(신호 갈래만 뺀다).
+               and "Traceback (most recent call last)" in out and "traceback 을 그대로" in out
+               # [1.11.2 5회차 테스트 렌즈 low] 예외 갈래의 머리 줄을 본다 — 신호 갈래 문구로 바뀌어도 초록이었다.
+               and "결과를 처리하다 예기치 못한 오류로 끝났다(RuntimeError)" in out and "중단됐다" not in out
                and rc3 == 2 and "덮을 수 없다" in out3 else
                "응답 뒤 내부 오류 [response_lost]: 기록 %d · 리뷰 %d · 결과 %d건 · 게이트 %d · 재준비 %d "
                "(기대 0 · 1 · 1건 · 2 · 2): %s / %s / %s"
@@ -5520,10 +7892,16 @@ def _check_lens_followups(gr):
                "(기대 0 · 1 · 하나 늘어남 · 2): %s" % (rc0, rc, before_lost, after_lost, rc2, err.strip()[:200]))
         # [3회차 상태 · 배선 · 적대적 · 일반 렌즈 low] 결과 폴더에 쓰지 못했으면 "남겼다 · 덮을 수 없다" 고 말하지 않는다.
         # [4회차 테스트 렌즈 low] 경고의 **고유 문구**로 본다 — "판정을 남기지 못했다"(첫 줄)로 통과하지 않게.
+        # [1.11.2 26회차 테스트 렌즈 low · 사용자 결정 26.12.07] 결과 폴더를 믿을 수 있으면 게이트가 같은 내용의 앞선 렌즈 기록으로
+        #   커밋을 연다 — 그 사실과 '커밋하지 말고' 를 알린다(`_say_internal_error` 의 `blocked is None` 갈래). 처음엔 첫 줄만 단언해,
+        #   이 줄을 지우거나 조건을 뒤집어도(`+ None` 의 TypeError 를 바깥 except 가 삼켜 traceback 안내까지 사라진다) 초록이었다.
+        trusted_warn = "같은 내용의 앞선 렌즈 기록이 있으면 커밋이 열린다. 커밋하지 말고"
         rc, out = run(["boom_nowrite", "--staged"])
         yield (None if rc == 1 and "그 사실도 결과 폴더에 남기지 못했다" in out
-               and "결과 파일(response_excerpt)에 남겼다" not in out else
-               "응답 뒤 내부 오류 [기록도 실패]: exit %d (기대 1 · 경고 · '남겼다' 없음): %s" % (rc, out[-300:]))
+               and "결과 파일(response_excerpt)에 남겼다" not in out and trusted_warn in out
+               and "믿을 수 없어 커밋을 막는다" not in out else
+               "응답 뒤 내부 오류 [기록도 실패]: exit %d (기대 1 · 경고 · '남겼다' 없음 · 앞선 렌즈 기록으로 열린다는 경고): %s"
+               % (rc, out[-300:]))
         rc, out = run(["boom_nocopy", "--staged", "--out", os.path.join(sandbox, "o_nocopy.json")])
         yield (None if rc == 1 and "그 사실도 결과 폴더에 남기지 못했다" in out
                and "결과 파일(response_excerpt)에 남겼다" not in out else
@@ -5531,17 +7909,460 @@ def _check_lens_followups(gr):
         rc, out = run(["boom_internal_nowrite", "--staged"])
         yield (None if rc == 1 and "결과도 남기지 못했다" in out else
                "내부 오류 [기록도 실패]: exit %d (기대 1 · '결과도 남기지 못했다'): %s" % (rc, out[-300:]))
+        # [1.11.2 25회차 배선 렌즈 low · 사용자 결정 26.12.07] 응답 전 내부 오류에서 `--out` 에만 못 쓰고 결과 폴더 사본은 남았으면 남긴
+        #   것이다(`recorded = written is not None or copied`) — '결과도 남기지 못했다' 가 아니라 '--out 에는 쓰지 못했다 · 위 기록은
+        #   결과 폴더의 사본이다' 다. 처음엔 이 갈래를 지나는 시나리오가 없어 `or copied` 를 지워도 초록이었다.
+        before = len(result_paths())
+        rc, out = run(["preboom_outfail", "--staged", "--out", os.path.join(sandbox, "o_preboom_outfail.json")])
+        modes = [(_read_json(p).get("_meta") or {}).get("mode") for p in result_paths()[before:]]
+        yield (None if rc == 1 and modes == ["internal_error"] and "결과도 남기지 못했다" not in out
+               and "에는 쓰지 못했다 — 위 기록은 결과 폴더의 사본이다" in out else
+               "응답 전 내부 오류 [--out 실패 · 사본 성공]: exit %d · 새 결과 %r (기대 1 · internal_error 하나 · '결과도 남기지 "
+               "못했다' 없음 · --out 실패 안내): %s" % (rc, modes, out[-300:]))
+        # [1.11.2 15회차 테스트 렌즈 low] `--out` 쓰기와 결과 폴더 사본이 **모두** 실패하면 "위 기록은 결과 폴더의 사본이다" 를
+        #   말하지 않는다 — 없는 사본을 가리킨다. 이 갈래를 지나는 시나리오가 없어 `and recorded` 를 빼도 초록이었다.
+        out_bc = os.path.join(sandbox, "o_boom_outcopy.json")
+        before = len(result_paths())
+        rc, out = run(["boom_outcopy_fail", "--staged", "--out", out_bc])
+        news = result_paths()[before:]
+        yield (None if rc == 1 and news == [] and "그 사실도 결과 폴더에 남기지 못했다" in out
+               and "결과 폴더의 사본이다" not in out and "결과 파일(response_excerpt)에 남겼다" not in out else
+               "응답 뒤 내부 오류 [--out · 사본 모두 실패]: exit %d · 새 결과 %d건 (기대 1 · 0건 · 경고 · '결과 폴더의 사본이다' "
+               "없음): %s" % (rc, len(news), out[-300:]))
+        # [1.11.2 16회차 상태 렌즈 질문 · 사용자 결정 26.12.02] 응답 뒤 내부 오류의 기록은 보존 기한 정리를 하지 않는다 — `main` 이
+        #   신호를 모두 무시하게 한 뒤라, 처음엔 결과 폴더 전체를 훑는 정리가 끊을 수 없는 시간을 결과 폴더 크기만큼 늘렸다. 대조(정상
+        #   판정)에서는 같은 표지가 찍혀야 한다 — 표지가 정리 자리에 닿지 않으면 아래 "없음" 단언이 늘 초록이다.
+        rc, out = run(["sweep_mark", "--staged"])
+        yield (None if rc == 5 and "[정리 표지]" in out else
+               "보존 기한 정리 표지 [대조: 정상 판정]: exit %d (기대 5 · 표지 있음 — 표지가 정리 자리에 닿지 않는다): %s"
+               % (rc, out[-300:]))
+        for label_, extra_ in (("결과 폴더에 직접", []),
+                               ("--out · 사본", ["--out", os.path.join(sandbox, "o_boom_sweep.json")])):
+            before = len(result_paths())
+            rc, out = run(["boom_sweep", "--staged"] + extra_)
+            modes = [(_read_json(p).get("_meta") or {}).get("mode") for p in result_paths()[before:]]
+            yield (None if rc == 1 and modes == ["response_lost"] and "[정리 표지]" not in out else
+                   "응답 뒤 내부 오류 [%s · 보존 기한 정리]: exit %d · 새 결과 %r (기대 1 · response_lost 하나 · 표지 없음 — 신호를 "
+                   "무시하는 구간에서 결과 폴더를 훑지 않는다): %s" % (label_, rc, modes, out[-300:]))
+
+        # [1.11.2 — 1.11.1 TODOS] 응답을 받은 뒤 결과를 쓰기 전의 중단 신호도 response_lost — 같은 내용의 앞선 렌즈 기록으로 커밋을
+        #   열지 않는다. 종료 코드는 신호 관례(130 · 143)이고, 응답을 기다리는 동안의 중단은 그대로 비수행이다.
+        # ⛔ 중단 갈래는 임시 폴더를 지운다 — 파괴형 변이(조부모 삭제)가 격리 폴더 밖을 지우지 않게 자식의 TMPDIR 를 세 겹 아래에
+        #   가두고 카나리로 드러낸다(`_nested_tmp`, 26.09.14 사고 2). 처음엔 가두지 않아 변이 검사의 카나리가 사라졌다.
+        # ⛔ [26.11.22 사고의 실제 경로 — 1.11.2 컨테이너 변이 검사에서 감사 훅이 rmtree('/') 를 막아 드러났다] 가둠을
+        #   **시나리오마다 새로** 만든다. 처음엔 네 시나리오가 가둠 하나를 함께 써, 첫 시나리오의 (변이된) 정리가 그 TMPDIR 를
+        #   지우자 다음 자식들의 tempfile 이 /tmp 로 물러났고, 조부모 삭제가 `/` 를 겨눴다. 호스트에서는 그대로 실행돼 홈과
+        #   sshfs 로 붙은 원격 마운트 폴더가 지워졌다. `_review_runner` 도 TMPDIR 이 없으면 자식을 띄우지 않는다.
+        sig_checks = []
+
+        def run_sig(argv, with_err=False):
+            tmp_, missing_ = _nested_tmp(os.path.join(sandbox, "sig%d" % len(sig_checks)))
+            sig_checks.append(missing_)
+            return _review_runner(repo, dict(env, TMPDIR=tmp_, TEMP=tmp_, TMP=tmp_))(argv, with_err=with_err)
+
+        def after_record(text, argv, runner=run):
+            write("a.py", text)
+            git("add", "a.py")
+            lens("--staged", "--lens")
+            rc0_, _o = lens("--staged", *record)
+            before_ = len(result_paths())
+            rc_, out_ = runner(argv)
+            news = [_read_json(p) for p in result_paths()[before_:]]
+            rc_gate, err_ = _gate_call(gate, repo, "git commit -m x", env)
+            return rc0_, rc_, out_, news, rc_gate, err_
+
+        for verdict_, sig_, rc_want, text_ in (("render_sigint", "SIGINT", 130, "a = 12\n"),
+                                               ("render_sigterm", "SIGTERM", 143, "a = 13\n")):
+            # [1.11.2 5회차 테스트 렌즈 low] stderr 도 받는다 — 신호 갈래가 traceback 을 찍지 않는지, SKILL.md 가 응답 뒤 중단을
+            #   가르는 기준으로 인용한 화면 줄이 그대로인지 본다(둘 다 시험이 보지 않아 바뀌어도 초록이었다).
+            rc0, rc, out, news, rc2, err = after_record(text_, [verdict_, "--staged"],
+                                                        lambda a: run_sig(a, with_err=True))
+            metas = [d.get("_meta") or {} for d in news]
+            rc3, out3 = lens("--staged", "--lens")
+            # [1.11.2 15회차 배선 렌즈 low] 호출 기록을 남긴 뒤의 중단은 보류 호출을 다시 넣지 않는다(구조화 호출 한 줄 · 미분류 없음).
+            stages_ = [(c.get("stage"), c.get("cause")) for c in ((metas[0].get("calls") or []) if metas else [])]
+            yield (None if rc0 == 0 and rc == rc_want and [m.get("mode") for m in metas] == ["response_lost"]
+                   and metas[0].get("exit_code") == rc_want and metas[0].get("signal") == sig_
+                   and [st for st in stages_ if st[0] == "structured"] == [("structured", "ok")]
+                   and "request_changes" in str(news[0].get("response_excerpt"))
+                   and "중단됐다(%s)" % sig_ in out and "결과 파일(response_excerpt)에 남겼다" in out
+                   and "Gemini 가 응답한 뒤 결과를 쓰기 전이라 판정을 남기지 못했다" in out
+                   and "리뷰가 수행되지 않았다" not in out
+                   and "traceback 을 그대로" not in out and "Traceback (most recent call last)" not in out
+                   and rc2 == 2 and "response_lost" in err and rc3 == 2 and "덮을 수 없다" in out3 else
+                   "응답 뒤 중단 [%s]: 기록 %d · 리뷰 %d · 새 결과 %r · 호출 %r · 게이트 %d · 재준비 %d "
+                   "(기대 0 · %d · response_lost(exit %d · signal) · 구조화 ok 한 줄 · 2 · 2): %s / %s"
+                   % (sig_, rc0, rc, [(m.get("mode"), m.get("exit_code"), m.get("signal")) for m in metas], stages_,
+                      rc2, rc3, rc_want, rc_want, out[-300:], err.strip()[:160]))
+        rc, out = run_sig(["sigint_nowrite", "--staged"])
+        # [26회차 테스트 렌즈 low] 중단 갈래도 앞선 렌즈 기록으로 열린다는 경고를 낸다(위 boom_nowrite 와 같은 줄).
+        yield (None if rc == 130 and "그 사실도 결과 폴더에 남기지 못했다" in out
+               and "결과 파일(response_excerpt)에 남겼다" not in out
+               and "같은 내용의 앞선 렌즈 기록이 있으면 커밋이 열린다. 커밋하지 말고" in out else
+               "응답 뒤 중단 [기록도 실패]: exit %d (기대 130 · 경고 · '남겼다' 없음 · 앞선 렌즈 기록으로 열린다는 경고): %s"
+               % (rc, out[-300:]))
+        rc0, rc, out, news, rc2, err = after_record("a = 14\n", ["wait_sigint", "--staged"], run_sig)
+        yield (None if rc0 == 0 and rc == 130 and news == [] and "리뷰가 수행되지 않았다" in out and rc2 == 0 else
+               "응답 전 중단 [SIGINT]: 기록 %d · 리뷰 %d · 새 결과 %d건 · 게이트 %d (기대 0 · 130 · 0건 · 0 — 비수행은 앞선 기록을 "
+               "가리지 않는다): %s" % (rc0, rc, len(news), rc2, out[-200:]))
+        # [1.11.2 13회차 적대적 렌즈 질문 · 사용자 결정 26.12.01] 응답을 받은 뒤 분류가 끝나기 전의 중단도 response_lost 다.
+        rc0, rc, out, news, rc2, err = after_record("a = 34\n", ["classify_sigterm", "--staged"], run_sig)
+        modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+        # [1.11.2 15회차 배선 렌즈 low · 사용자 결정 26.12.02] 응답한 호출이 `_meta.calls` 에 남는다(미분류) — 처음엔 호출 기록이
+        #   분류 뒤에 붙어 빠졌다(`--stats` 가 그 토큰을 불완전 표시도 없이 빠뜨렸다).
+        held_ = [_held_calls(d) for d in news]
+        # [1.11.2 16회차 테스트 렌즈 low] 그 호출에 응답한 호출의 usage(가짜 래퍼의 input_tokens 4321)가 실린다.
+        usage_ = [_held_usage(d) for d in news]
+        yield (None if rc0 == 0 and rc == 143 and modes == [("response_lost", 143)] and rc2 == 2 and "response_lost" in err
+               and held_ == [[("structured", "unclassified")]] and usage_ == [[4321]] else
+               "응답 뒤 중단 [분류 도중 SIGTERM]: 기록 %d · 리뷰 %d · 새 결과 %r · 미분류 호출 %r · 그 토큰 %r · 게이트 %d "
+               "(기대 0 · 143 · response_lost exit 143 · 구조화 호출 하나 · 응답한 호출의 usage 4321 · 2 — 응답이 사라지면 막는다): "
+               "%s / %s" % (rc0, rc, modes, held_, usage_, rc2, out[-300:], err.strip()[:160]))
+        # 분류가 ok 가 아니면 표시를 끈다 — 그 뒤(텍스트 재시도를 기다리는 동안)의 중단은 응답 전 중단과 같다.
+        rc0, rc, out, news, rc2, err = after_record("a = 35\n", ["unclassified_wait_sigint", "--staged"], run_sig)
+        yield (None if rc0 == 0 and rc == 130 and news == [] and "리뷰가 수행되지 않았다" in out and rc2 == 0 else
+               "응답 표시 [분류가 ok 가 아닌 뒤의 Ctrl+C]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · 130 · 0건 · 0 — "
+               "리뷰가 아닌 출력을 response_lost 로 남기지 않는다): %s"
+               % (rc0, rc, [(d.get("_meta") or {}).get("mode") for d in news], rc2, out[-200:]))
+        # [1.11.2 14회차 테스트 · 배선 · 적대적 렌즈 · 사용자 결정 26.12.02] 같은 계약을 대체 주 모델의 응답 · 텍스트 재시도의 원문에서도
+        #   고정한다 — 앞의 두 검사는 기본 모델의 구조화 응답만 지난다.
+        # [1.11.2 16회차 테스트 렌즈 low] 보충된 호출의 토큰 — 대체 주 모델은 가짜 래퍼의 usage(4322), 텍스트 출력은 래퍼가 없어
+        #   "알 길이 없다"(text_output)다.
+        for a, verdict, label, stage_, usage_want in (
+                ("a = 36\n", "standin_classify_sigterm", "대체 주 모델 · 분류 도중 SIGTERM", "structured", 4322),
+                ("a = 37\n", "text_classify_sigterm", "텍스트 재시도 · 분류 도중 SIGTERM", "text", "text_output")):
+            rc0, rc, out, news, rc2, err = after_record(a, [verdict, "--staged"], run_sig)
+            modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+            held_ = [_held_calls(d) for d in news]
+            usage_ = [_held_usage(d) for d in news]
+            yield (None if rc0 == 0 and rc == 143 and modes == [("response_lost", 143)] and rc2 == 2
+                   and "response_lost" in err and held_ == [[(stage_, "unclassified")]] and usage_ == [[usage_want]] else
+                   "응답 뒤 중단 [%s]: 기록 %d · 리뷰 %d · 새 결과 %r · 미분류 호출 %r · 그 토큰 %r · 게이트 %d "
+                   "(기대 0 · 143 · response_lost exit 143 · %s 호출 하나 · %r · 2 — 응답이 사라지면 막는다): %s / %s"
+                   % (label, rc0, rc, modes, held_, usage_, rc2, stage_, usage_want, out[-300:], err.strip()[:160]))
+        for a, verdict, label in (("a = 38\n", "standin_unclassified_wait_sigint", "대체 주 모델 · 분류가 ok 가 아닌 뒤의 Ctrl+C"),
+                                  ("a = 39\n", "text_unclassified_sigint", "텍스트 재시도 · 분류가 ok 가 아닌 뒤의 Ctrl+C")):
+            rc0, rc, out, news, rc2, err = after_record(a, [verdict, "--staged"], run_sig)
+            yield (None if rc0 == 0 and rc == 130 and news == [] and "리뷰가 수행되지 않았다" in out and rc2 == 0 else
+                   "응답 표시 [%s]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · 130 · 0건 · 0 — "
+                   "리뷰가 아닌 출력을 response_lost 로 남기지 않는다): %s"
+                   % (label, rc0, rc, [(d.get("_meta") or {}).get("mode") for d in news], rc2, out[-200:]))
+        # [1.11.2 22회차 테스트 렌즈 low · 사용자 결정 26.12.04] rc 0 이 아닌 출력(쿼터 오류 등)을 분류하는 도중의 중단은 응답 전 중단과
+        #   같다 — 분류 전 응답 표시는 rc 0 일 때만 켠다(구조화 호출 · 텍스트 재시도 두 자리).
+        for a, verdict, label in (("a = 44\n", "rc1_classify_sigterm", "구조화 호출 rc 1 · 분류 도중 SIGTERM"),
+                                  ("a = 45\n", "text_rc1_classify_sigterm", "텍스트 재시도 rc 1 · 분류 도중 SIGTERM")):
+            rc0, rc, out, news, rc2, err = after_record(a, [verdict, "--staged"], run_sig)
+            yield (None if rc0 == 0 and rc == 143 and news == [] and "리뷰가 수행되지 않았다" in out and rc2 == 0 else
+                   "응답 표시 [%s]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · 143 · 0건 · 0 — rc 0 이 아닌 출력을 "
+                   "response_lost 로 남기지 않는다): %s"
+                   % (label, rc0, rc, [(d.get("_meta") or {}).get("mode") for d in news], rc2, out[-200:]))
+        # [1.11.2 23회차 적대적 렌즈 low · 사용자 결정 26.12.05] 중단 · 예외 갈래에 들어간 직후(첫 suppress 전)에 처리된 신호도 그 신호의
+        #   중단으로 기록한다 — 응답이 있으니 response_lost 이고 게이트가 막는다(처음엔 아무 기록도 남지 않아 앞선 렌즈 기록으로 열렸다).
+        for a, verdict, want_rc, label in (("a = 46\n", "late_signal_boom", 143, "예외 갈래 첫 명령의 SIGTERM"),
+                                           ("a = 47\n", "late_signal_sigterm", 130, "중단 갈래 첫 명령의 Ctrl+C")):
+            rc0, rc, out, news, rc2, err = after_record(a, [verdict, "--staged"], run_sig)
+            modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+            yield (None if rc0 == 0 and rc == want_rc and modes == [("response_lost", want_rc)] and rc2 == 2 else
+                   "갈래 첫 명령의 신호 [%s]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · %d · response_lost exit %d · 2 — "
+                   "응답이 사라지면 막는다): %s / %s"
+                   % (label, rc0, rc, modes, rc2, want_rc, want_rc, out[-300:], err.strip()[:160]))
+        # [1.11.2 1회차 적대적 렌즈 low] response_lost 를 쓰는 도중 두 번째 Ctrl+C 가 와도 기록이 남는다(중단 갈래는 SIGINT 도 무시).
+        rc0, rc, out, news, rc2, err = after_record("a = 17\n", ["double_sigint", "--staged"], run_sig)
+        modes = [(d.get("_meta") or {}).get("mode") for d in news]
+        yield (None if rc0 == 0 and rc == 130 and modes == ["response_lost"] and rc2 == 2 and "response_lost" in err else
+               "응답 뒤 중단 [기록 중 두 번째 Ctrl+C]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d "
+               "(기대 0 · 130 · response_lost · 2): %s / %s" % (rc0, rc, modes, rc2, out[-300:], err.strip()[:160]))
+        # [1.11.2 3회차 테스트 · 배선 렌즈 low] 예외 갈래(응답 뒤 내부 오류)도 response_lost 를 쓰는 동안 오는 Ctrl+C 에 끊기지 않는다.
+        rc0, rc, out, news, rc2, err = after_record("a = 23\n", ["boom_double_sigint", "--staged"], run_sig)
+        modes = [(d.get("_meta") or {}).get("mode") for d in news]
+        yield (None if rc0 == 0 and rc == 1 and modes == ["response_lost"] and rc2 == 2 and "response_lost" in err else
+               "응답 뒤 내부 오류 [기록 중 Ctrl+C]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d "
+               "(기대 0 · 1 · response_lost · 2): %s / %s" % (rc0, rc, modes, rc2, out[-300:], err.strip()[:160]))
+        # [1.11.2 1회차 상태 렌즈 low] 판정을 쓴 뒤 보존 기한 정리 도중 SIGTERM — 이미 남긴 판정 뒤에 response_lost 를 쌓지 않는다.
+        rc0, rc, out, news, rc2, err = after_record("a = 18\n", ["sweep_sigterm", "--staged"], run_sig)
+        modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+        yield (None if rc0 == 0 and rc == 143 and modes == [("reviewed", 0)] and rc2 == 0
+               # [1.11.2 2회차 상태 렌즈 low] 화면도 "수행되지 않았다" 가 아니라 남긴 결과를 가리킨다.
+               and "결과를 이미 남겼다" in out and "리뷰가 수행되지 않았다" not in out else
+               "판정 뒤 정리 도중 SIGTERM: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d "
+               "(기대 0 · 143 · reviewed exit 0 하나 · 0 — 판정을 가리지 않는다 · 남긴 결과 안내): %s / %s"
+               % (rc0, rc, modes, rc2, out[-300:], err.strip()[:160]))
+        # [1.11.2 2회차 상태 · 배선 · 테스트 렌즈 low] `--out` 실행도 정리한다(SIGTERM 이 거기서 난다) — 그리고 이미 쓴 `--out` 판정을
+        #   interrupted 로 덮지 않는다. 처음엔 덮고 "리뷰가 수행되지 않았다" 를 찍었다(결과 폴더 사본은 판정 그대로).
+        out_sw = os.path.join(sandbox, "o_sweep.json")
+        rc0, rc, out, news, rc2, err = after_record("a = 19\n", ["sweep_sigterm_out", "--staged", "--out", out_sw], run_sig)
+        modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+        kept = _read_json(out_sw) if os.path.isfile(out_sw) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        yield (None if rc0 == 0 and rc == 143 and modes == [("reviewed", 0)] and kept_mode == ("reviewed", 0) and rc2 == 0
+               and "결과를 이미 남겼다" in out and out_sw in out and "리뷰가 수행되지 않았다" not in out else
+               "판정 뒤 정리 도중 SIGTERM [--out]: 기록 %d · 리뷰 %d · 새 결과 %r · --out %r · 게이트 %d "
+               "(기대 0 · 143 · reviewed exit 0 · reviewed exit 0 · 0 · 남긴 결과 안내): %s / %s"
+               % (rc0, rc, modes, kept_mode, rc2, out[-300:], err.strip()[:160]))
+        # `--out` 에 쓰지 못하고 결과 폴더 사본만 남은 경우도 정리하고, 그 뒤의 중단이 사본을 가리지 않는다(`finish` 의 `or copied`).
+        out_sw2 = os.path.join(sandbox, "o_sweep_fail.json")
+        rc0, rc, out, news, rc2, err = after_record("a = 20\n", ["outfail_sweep_sigterm", "--staged", "--out", out_sw2],
+                                                    run_sig)
+        modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+        yield (None if rc0 == 0 and rc == 143 and modes == [("reviewed", 5)] and rc2 == 2 and "지적 있음" in err
+               and "결과를 이미 남겼다" in out and "결과 폴더의 사본(--out 에는 쓰지 못했다 · 종료코드 5)" in out
+               and "리뷰가 수행되지 않았다" not in out else
+               "판정 뒤 정리 도중 SIGTERM [--out 쓰기 실패 · 사본만]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d "
+               "(기대 0 · 143 · reviewed exit 5 · 2 · 남긴 결과 안내): %s / %s"
+               % (rc0, rc, modes, rc2, out[-300:], err.strip()[:160]))
+        # [1.11.2 5회차 상태 렌즈 low] `--out` 에 판정을 쓴 뒤 결과 폴더 사본이 실패하고, 그 안내 줄을 찍는 도중 SIGTERM 이 와도
+        #   `--out` 의 판정을 response_lost(앞부분 발췌)로 덮지 않는다 — 사본도 실패해 지적 전문이 어디에도 남지 않게 된다.
+        out_cn = os.path.join(sandbox, "o_copy_note.json")
+        write("a.py", "a = 24\n")
+        git("add", "a.py")
+        rc, out = run_sig(["copy_note_stop", "--staged", "--out", out_cn])
+        kept = _read_json(out_cn) if os.path.isfile(out_cn) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        # [1.11.2 6회차 배선 · 적대적 렌즈 low] 안내 줄에서 끊겨도 사본 실패 안내가 화면에 남는다 — 처음엔 `결과를 이미 남겼다` 만
+        #   남아 SKILL.md 대로 읽으면 게이트가 그 판정을 보는 것으로 읽혔다(이 시험이 그 상태를 초록으로 고정하고 있었다).
+        # [1.11.2 27회차 적대적 렌즈 low · 사용자 결정 26.12.07] 게이트 안내(앞선 렌즈 기록으로 연다)도 중단 안내가 다시 찍는다 — 사본
+        #   실패 줄에서 끊기면 `finish` 의 안내까지 닿지 못한다(`_say_copy_failed`).
+        prior_lens = "앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다"
+        yield (None if rc == 143 and kept_mode == ("reviewed", 5) and "결과를 이미 남겼다" in out and out_cn in out
+               and "결과 폴더에 사본을 남기지 못했다" in out and prior_lens in out
+               and "판정을 남기지 못했다" not in out and "리뷰가 수행되지 않았다" not in out else
+               "판정 뒤 사본 실패 안내 도중 SIGTERM [--out]: exit %d · --out %r (기대 143 · reviewed exit 5 — 덮지 않는다 · "
+               "사본 실패 안내 · 앞선 렌즈 기록 경고): %s" % (rc, kept_mode, out[-300:]))
+        # 같은 자리의 예외(닫힌 파이프 등)도 같다 — 예외 갈래도 사본 실패를 함께 알린다.
+        out_cb = os.path.join(sandbox, "o_copy_boom.json")
+        write("a.py", "a = 26\n")
+        git("add", "a.py")
+        rc, out = run_sig(["copy_note_boom", "--staged", "--out", out_cb], with_err=True)
+        kept = _read_json(out_cb) if os.path.isfile(out_cb) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        yield (None if rc == 1 and kept_mode == ("reviewed", 5) and "결과를 이미 남겼다" in out
+               and "결과 폴더에 사본을 남기지 못했다" in out and prior_lens in out and "판정을 남기지 못했다" not in out else
+               "판정 뒤 사본 실패 안내 도중 예외 [--out]: exit %d · --out %r (기대 1 · reviewed exit 5 — 덮지 않는다 · "
+               "사본 실패 안내 · 앞선 렌즈 기록 경고): %s" % (rc, kept_mode, out[-300:]))
+        out_cs = os.path.join(sandbox, "o_copy_sweep.json")
+        write("a.py", "a = 25\n")
+        git("add", "a.py")
+        rc, out = run_sig(["copy_fail_sweep_stop", "--staged", "--out", out_cs])
+        kept = _read_json(out_cs) if os.path.isfile(out_cs) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        yield (None if rc == 143 and kept_mode == ("reviewed", 5) and "결과를 이미 남겼다" in out
+               and "결과 폴더에 사본을 남기지 못했다" in out and "판정을 남기지 못했다" not in out else
+               "판정 뒤 정리 도중 SIGTERM [--out · 사본 실패]: exit %d · --out %r (기대 143 · reviewed exit 5 · 사본 실패 안내): %s"
+               % (rc, kept_mode, out[-300:]))
+        gone = [g for missing_ in sig_checks for g in missing_()]
+        yield (None if not gone else
+               "응답 뒤 중단: 정리가 임시 폴더의 상위를 지움(카나리 사라짐: %s)" % ", ".join(gone))
+        seen_jails = len(sig_checks)      # [27회차] 이 뒤의 run_sig 가둠은 함수 끝 쪽에서 따로 본다(아래).
+
+        # [1.11.2 — 1.11.1 2회차 적대적 렌즈 질문] `--out` 에 쓰지 못해도 결과 폴더에 사본을 남긴다 — 판정(exit 5)도, 응답 뒤
+        #   내부 오류도. 종료 코드는 각각 2 · 1 이다.
+        out_path = os.path.join(sandbox, "o_fail.json")
+        rc0, rc, out, news, rc2, err = after_record("a = 15\n", ["out_fail", "--staged", "--out", out_path])
+        metas = [d.get("_meta") or {} for d in news]
+        yield (None if rc0 == 0 and rc == 2 and [(m.get("mode"), m.get("exit_code")) for m in metas] == [("reviewed", 5)]
+               and "결과 폴더에는 사본을 남겼다" in out and "이 결과(종료코드 5)를 본다" in out and rc2 == 2 and "지적 있음" in err
+               and "Gemini 는 응답했지만 게이트" not in out else
+               "--out 쓰기 실패 [판정 사본]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · 2 · reviewed exit 5 · 2): %s / %s"
+               % (rc0, rc, [(m.get("mode"), m.get("exit_code")) for m in metas], rc2, out[-240:], err.strip()[:160]))
+        # [1.11.2 6회차 테스트 렌즈 질문 · 사용자 결정 26.11.26] 승인 판정이면 `--out` 에 못 써도 그 사본으로 게이트가 연다(exit 2).
+        #   앞선 렌즈 기록 없이 돌린다 — 게이트를 여는 것이 그 사본뿐이다.
+        out_pa = os.path.join(sandbox, "o_fail_approve.json")
+        write("a.py", "a = 27\n")
+        git("add", "a.py")
+        before = len(result_paths())
+        rc, out = run(["out_fail_approve", "--staged", "--out", out_pa])
+        news = [((_read_json(p_).get("_meta") or {}).get("mode"), (_read_json(p_).get("_meta") or {}).get("exit_code"))
+                for p_ in result_paths()[before:]]
+        rc2, err = _gate_call(gate, repo, "git commit -m x", env)
+        # [1.11.2 21회차 테스트 렌즈 low] `--out` 에만 못 쓴 실행은 '결과 폴더에 이 판정을 남기지 못했다' 를 찍지 않는다 — 사본이 있다.
+        # [1.11.2 30회차 테스트 렌즈 low · 사용자 결정 26.12.08] 줄 끝의 원래 종료코드도 본다 — 종료 코드 표 2 행이 그 숫자(6 · 1)로
+        #   판정이 없는 응답을 가르라고 한다. 처음엔 숫자 앞까지만 봐, 숫자를 빼거나 반환 코드(2)를 실어도 초록이었다.
+        yield (None if rc == 2 and news == [("reviewed", 0)] and "결과 폴더에는 사본을 남겼다" in out
+               and "이 결과(종료코드 0)를 본다" in out and rc2 == 0
+               and "Gemini 는 응답했지만 게이트" not in out else
+               "--out 쓰기 실패 [승인 사본]: 리뷰 %d · 새 결과 %r · 게이트 %d (기대 2 · reviewed exit 0 · 0 — 사본으로 연다): %s / %s"
+               % (rc, news, rc2, out[-240:], err.strip()[:160]))
+        # [1.11.2 6회차 테스트 렌즈 low] `--out` 과 사본이 모두 실패하면 "사본을 남겼다" 고 말하지 않는다 — 그 안내는 사본이 있을 때만
+        #   찍는 쪽만 시험해, 조건이 늘 참이 돼도 초록이었다(SKILL.md 대로 읽으면 게이트가 지적을 본다고 오인한다).
+        out_cf = os.path.join(sandbox, "o_copy_fail.json")
+        write("a.py", "a = 28\n")
+        git("add", "a.py")
+        before = len(result_paths())
+        rc, out = run(["out_copy_fail", "--staged", "--out", out_cf])
+        news = result_paths()[before:]
+        # [1.11.2 27회차 적대적 렌즈 low · 사용자 결정 26.12.07] 게이트는 이 지적을 보지 못해 앞선 렌즈 기록으로 커밋을 연다 — 처음엔
+        #   `--out` 없는 쓰기 실패만 그 경고를 찍었다(`--out` 유무로 갈랐다).
+        # [1.11.2 31회차 테스트 렌즈 low · 사용자 결정 26.12.08] 첫 줄의 원래 종료코드(지적 5)도 본다 — 종료 코드 표 2 행이 그 숫자로
+        #   판정이 없는 응답을 가른다. 처음엔 '결과를 쓰지 못했다' 까지만 봐 숫자를 빼거나 2 를 실어도 초록이었다.
+        yield (None if rc == 2 and news == [] and "결과 폴더에는 사본을 남겼다" not in out
+               and "결과 폴더에 사본을 남기지 못했다" in out and "결과를 쓰지 못했다 — 종료코드 5 대신 2 로 끝낸다" in out
+               and prior_lens in out else
+               "--out 쓰기 · 사본 모두 실패: 리뷰 %d · 새 결과 %d건 (기대 2 · 0건 · '사본을 남겼다' 없음 · 사본 실패 안내 · 앞선 렌즈 "
+               "기록 경고): %s" % (rc, len(news), out[-300:]))
+        # [27회차] `--out` 에는 쓰고 사본만 실패해도 같다(종료 코드는 원래 5). 리뷰가 수행되지 않은 결과(시간 초과)는 가리는 판정이
+        #   없어 그 경고를 찍지 않는다.
+        for name_, src_, want_rc, warn in (("copy_fail_only", "a = 52\n", 5, True), ("timeout_copy_fail", "a = 53\n", 4, False)):
+            out_co = os.path.join(sandbox, "o_%s.json" % name_)
+            write("a.py", src_)
+            git("add", "a.py")
+            before = len(result_paths())
+            rc, out = run([name_, "--staged", "--out", out_co])
+            news = result_paths()[before:]
+            yield (None if rc == want_rc and news == [] and os.path.isfile(out_co)
+                   and "결과 폴더에 사본을 남기지 못했다" in out and (prior_lens in out) == warn else
+                   "--out 에 쓰고 사본만 실패 [%s]: 리뷰 %d · 새 결과 %d건 (기대 %d · 0건 · 사본 실패 안내 · 앞선 렌즈 기록 경고 %s): %s"
+                   % (name_, rc, len(news), want_rc, "있음" if warn else "없음", out[-300:]))
+        # [1.11.2 7회차 일반 · 적대적 렌즈 low] 리뷰가 수행되지 않은 결과(시간 초과)의 사본 · 그 뒤의 중단 · 예외는 판정을 남긴 것으로
+        #   말하지 않는다 — 종료 코드 표 2 행 · SKILL.md 는 `결과 폴더에는 사본을 남겼다` · `결과를 이미 남겼다` 를 "리뷰는 된 것이다 ·
+        #   남긴 판정이 유효하다" 로 읽는다. 처음엔 mode 를 가리지 않고 찍었다.
+        out_to = os.path.join(sandbox, "o_timeout_fail.json")
+        write("a.py", "a = 29\n")
+        git("add", "a.py")
+        before = len(result_paths())
+        rc, out = run(["timeout_outfail", "--staged", "--out", out_to])
+        news = [((_read_json(p_).get("_meta") or {}).get("mode"), (_read_json(p_).get("_meta") or {}).get("exit_code"))
+                for p_ in result_paths()[before:]]
+        yield (None if rc == 2 and news == [("timeout", 4)] and "결과 폴더에는 사본을 남겼다" not in out
+               and "결과 폴더에는 이 결과(timeout · 종료코드 4)의 사본을 남겼다" in out and "리뷰가 수행되지 않은 결과다" in out else
+               "--out 쓰기 실패 [비수행 사본]: 리뷰 %d · 새 결과 %r (기대 2 · timeout exit 4 · '사본을 남겼다' 없음 · 비수행 안내): %s"
+               % (rc, news, out[-300:]))
+        # [1.11.2 20회차 적대적 렌즈 low · 사용자 결정 26.12.04] `--out` 없이 받은 판정을 결과 폴더에 쓰지 못하면 2 로 끝낸다. 처음엔
+        #   원래 종료 코드(승인이면 0)로 끝났고, 같은 디스크로 보내던 출력까지 죽으면 안내 줄도 사라져 exit 0 만 남았다(1.11.1 은 종료
+        #   때의 비우기 실패로 우연히 120). 판정이 없는 결과(시간 초과)는 원래 코드(4)가 이미 통과가 아니다 — 2 로 바꾸지 않는다.
+        # [21회차 상태 · 일반 렌즈 low · 사용자 결정 26.12.04] 응답을 남기지 못하면 앞선 렌즈 기록으로 게이트가 열 수 있다고 알리고
+        #   (커밋하지 말 것), 판정이 없는 응답(파싱 실패)은 판정이라 부르지 않는다.
+        for name_, src_, want_rc, kind in (("resdir_fail_approve", "a = 41\n", 2, "판정"),
+                                           ("resdir_fail_parse", "a = 43\n", 2, "응답"),
+                                           ("resdir_fail_timeout", "a = 42\n", 4, None)):
+            write("a.py", src_)
+            git("add", "a.py")
+            before = len(result_paths())
+            rc, out = run([name_, "--staged"])
+            news = result_paths()[before:]
+            rc2, err = _gate_call(gate, repo, "git commit -m x", env)
+            judged = kind is not None
+            # [1.11.2 31회차 테스트 렌즈 low · 사용자 결정 26.12.08] 첫 줄 · 응답 줄의 원래 종료코드(승인 0 · 파싱 실패 1)도 본다.
+            orig = {"판정": 0, "응답": 1}.get(kind)
+            yield (None if rc == want_rc and news == [] and ("결과를 쓰지 못했다" in out) == judged
+                   and ("결과를 쓰지 못했다 — 종료코드 %s 대신 2 로 끝낸다" % orig in out) == judged
+                   and ("결과 폴더에 이 판정을 남기지 못했다" in out) == (kind == "판정")
+                   and ("판정이 없는 응답이다" in out) == (kind == "응답")
+                   and ("판정이 없는 응답이다 — 원래 종료코드 1 의 뜻대로 읽는다" in out) == (kind == "응답")
+                   and ("앞선 렌즈 기록이 있으면 게이트가 그것으로 커밋을 연다" in out) == judged and rc2 != 0 else
+                   "결과 폴더 쓰기 실패 [--out 없음 · %s]: 리뷰 %d · 새 결과 %d건 · 게이트 %d (기대 %d · 0건 · 쓰기 실패 안내 %s · "
+                   "게이트 막음): %s" % (name_, rc, len(news), rc2, want_rc, kind, out[-300:]))
+        # [1.11.2 24회차 호환성 렌즈 low · 사용자 결정 26.12.06] Windows 공유 결과 폴더(shared)의 --out 없는 판정 — 2 이고 원인을
+        #   %LOCALAPPDATA% 로 알린다(처음엔 '결과 폴더(링크 · 소유자)를 고친 뒤' 라 다시 돌려도 계속 2 였다).
+        write("a.py", "a = 48\n")
+        git("add", "a.py")
+        rc, out = run(["shared_approve", "--staged"], with_err=True)
+        # [1.11.2 31회차 테스트 렌즈 low · 사용자 결정 26.12.08] SKILL.md 가 세 곳에서 인용한 '게이트는 … 커밋을 막는다' 줄도 본다 —
+        #   처음엔 'LOCALAPPDATA' 만 봐, 안내를 다듬다 그 줄이 빠져도 초록이었다(에이전트가 믿을 수 없는 결과 폴더를 알아보지 못한다).
+        yield (None if rc == 2 and "LOCALAPPDATA" in out and "링크 · 소유자" not in out
+               and "게이트는 공유 임시 폴더(%LOCALAPPDATA% 가 없다)의 결과를 믿지 않아 커밋을 막는다" in out else
+               "Windows 공유 결과 폴더(shared)의 --out 없는 판정 안내가 원인을 가리키지 않는다: exit %d: %s" % (rc, out[-300:]))
+        # [1.11.2 25회차 일반 · 호환성 렌즈 low · 사용자 결정 26.12.07] 같은 상태의 응답 뒤 내부 오류도 원인을 알린다 — 처음엔 '앞선
+        #   렌즈 기록이 있으면 커밋이 열린다 · 결과 폴더를 확인한다' 만 찍었다(게이트는 공유 폴더라 막는다). 중단 · 예외 갈래를
+        #   지나므로 시나리오마다 새 가둠(`run_sig`)에서 돌린다.
+        write("a.py", "a = 49\n")
+        git("add", "a.py")
+        rc, out = run_sig(["shared_boom_render", "--staged"])
+        yield (None if rc == 1 and "그 사실도 결과 폴더에 남기지 못했다" in out and "LOCALAPPDATA" in out
+               and "커밋이 열린다" not in out and "링크 · 소유자" not in out else
+               "Windows 공유 결과 폴더(shared)의 응답 뒤 내부 오류 안내가 원인을 가리키지 않는다: exit %d: %s" % (rc, out[-300:]))
+        # [25회차 배선 렌즈 low] 결과 표시 뒤 중단은 '게이트가 읽는 결과 폴더가 아닌 곳' 과 원인을 알리고, '--stats 가 보지 못한다'
+        #   고 말하지 않는다 — 처음엔(22회차) 사본 실패 줄을 다시 찍었다.
+        write("a.py", "a = 50\n")
+        git("add", "a.py")
+        rc, out = run_sig(["shared_sweep_sigterm", "--staged"])
+        yield (None if rc == 143 and "이미 남겼다" in out and "게이트가 읽는 결과 폴더가 아닌 곳" in out and "LOCALAPPDATA" in out
+               and "--stats 가 이 결과를 보지 못한다" not in out else
+               "Windows 공유 결과 폴더(shared)의 결과 표시 뒤 중단 안내가 원인을 가리키지 않거나 '--stats 가 보지 못한다' 고 한다: "
+               "exit %d: %s" % (rc, out[-300:]))
+        write("a.py", "a = 30\n")
+        git("add", "a.py")
+        rc, out = run_sig(["timeout_sweep_stop", "--staged"])
+        # [1.11.2 15회차 테스트 렌즈 low] `--out` 없이 끝난 실행은 사본 실패를 말하지 않는다 — `finish` 의 안내 · 표시 조건에서
+        #   `args.out` 을 빼도 초록이었다(사본 실패를 "없음" 으로 보는 단언이 `_record_failure` 경로에만 있었다).
+        yield (None if rc == 143 and "리뷰가 수행되지 않은 결과(timeout)를 이미 남겼다" in out
+               and "결과를 이미 남겼다" not in out and "사본을 남기지 못했다" not in out else
+               "비수행 결과 뒤 정리 도중 SIGTERM: exit %d (기대 143 · '리뷰가 수행되지 않은 결과(timeout)' · '결과를 이미 남겼다' "
+               "없음 · --out 이 없으니 사본 실패 안내 없음): %s" % (rc, out[-300:]))
+        write("a.py", "a = 31\n")
+        git("add", "a.py")
+        rc, out = run_sig(["timeout_saveline_boom", "--staged"], with_err=True)
+        yield (None if rc == 1 and "리뷰가 수행되지 않은 결과(timeout)를 이미 남겼다" in out
+               and "결과를 이미 남겼다" not in out and "사본을 남기지 못했다" not in out else
+               "비수행 결과 뒤 결과 저장 줄에서 끊김: exit %d (기대 1 · '리뷰가 수행되지 않은 결과(timeout)' · '결과를 이미 남겼다' "
+               "없음 · --out 이 없으니 사본 실패 안내 없음): %s" % (rc, out[-300:]))
+        # [1.11.2 10회차 적대적 렌즈 low] 응답이 없는 결과(시간 초과)를 `--out` 에 쓴 뒤 사본을 쓰는 도중 SIGTERM — 그 `--out` 을
+        #   interrupted 로 덮지 않는다. 처음엔 사본 뒤에야 결과 표시를 켜, 그 사이 두 표시가 모두 꺼져 비수행 갈래로 갔다.
+        out_tc = os.path.join(sandbox, "o_timeout_copy.json")
+        write("a.py", "a = 32\n")
+        git("add", "a.py")
+        rc, out = run_sig(["timeout_copy_stop", "--staged", "--out", out_tc])
+        kept = _read_json(out_tc) if os.path.isfile(out_tc) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        # ⚠ 시간 초과 안내 자체가 "리뷰가 수행되지 않았다" 를 담는다 — 비수행 중단 갈래만의 줄(`중단됐다(SIGTERM) — 리뷰가 …`)을 본다.
+        yield (None if rc == 143 and kept_mode == ("timeout", 4) and "리뷰가 수행되지 않은 결과(timeout)를 이미 남겼다" in out
+               and out_tc in out and "중단됐다(SIGTERM) — 리뷰가 수행되지 않았다" not in out else
+               "비수행 결과의 사본을 쓰는 도중 SIGTERM [--out]: exit %d · --out %r (기대 143 · timeout exit 4 — 덮지 않는다 · "
+               "'리뷰가 수행되지 않은 결과(timeout)를 이미 남겼다'): %s" % (rc, kept_mode, out[-300:]))
+        # 응답이 있는 결과는 같은 자리의 중단이 response_lost 로 남아 게이트가 막는다(맞바꿈 — 6회차 사용자 결정). 응답이 있는
+        #   결과까지 사본보다 먼저 표시하면 사본이 빠지고 화면은 "결과를 이미 남겼다" 라, 앞선 렌즈 기록으로 커밋이 열린다.
+        out_rc = os.path.join(sandbox, "o_copy_sigterm.json")
+        rc0, rc, out, news, rc2, err = after_record("a = 33\n", ["copy_sigterm", "--staged", "--out", out_rc], run_sig)
+        modes = [((d.get("_meta") or {}).get("mode"), (d.get("_meta") or {}).get("exit_code")) for d in news]
+        yield (None if rc0 == 0 and rc == 143 and modes == [("response_lost", 143)] and rc2 == 2 and "response_lost" in err
+               and "결과를 이미 남겼다" not in out else
+               "응답 결과의 사본을 쓰는 도중 SIGTERM [--out]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d "
+               "(기대 0 · 143 · response_lost exit 143 · 2 — 게이트가 막는다): %s / %s"
+               % (rc0, rc, modes, rc2, out[-300:], err.strip()[:160]))
+        # [1.11.2 27회차 상태 렌즈 low · 사용자 결정 26.12.07] 위 카나리 확인(`seen_jails`) 뒤에 돈 run_sig 시나리오(shared_boom_render ·
+        #   shared_sweep_sigterm · timeout_sweep_stop · timeout_saveline_boom · timeout_copy_stop · copy_sigterm)의 가둠도 본다. 처음엔
+        #   확인이 한 번뿐이라, 정리가 이 시나리오들의 중단 갈래에서만 임시 폴더의 상위를 지워도 초록이었다(삭제는 가둠 안에 머물러
+        #   변이 검사의 격리 폴더 카나리 · 감사 훅에도 걸리지 않는다). run_sig 시나리오를 이 뒤에 더하면 이 확인을 그 뒤로 옮긴다.
+        #   [28회차 테스트 렌즈 low · 사용자 결정 26.12.07] '카나리가 사라지면 빨강' 갈래는 마지막 가둠의 카나리 하나만 지우는 변이가
+        #   증명한다 — 파괴형 변이의 기대 문구('상위를 지')는 앞쪽 검사가 먼저 내므로 이 판정을 증명하지 못한다.
+        late_gone = [g for missing_ in sig_checks[seen_jails:] for g in missing_()]
+        yield (None if sig_checks[seen_jails:] and not late_gone else
+               "응답 뒤 중단 [뒤쪽 시나리오 %d개]: 정리가 임시 폴더의 상위를 지움(카나리 사라짐: %s)"
+               % (len(sig_checks) - seen_jails, ", ".join(late_gone) or "없음 — 뒤쪽 시나리오가 run_sig 로 돌지 않았다"))
+        rc0, rc, out, news, rc2, err = after_record("a = 16\n", ["boom_outfail", "--staged", "--out", out_path])
+        metas = [d.get("_meta") or {} for d in news]
+        yield (None if rc0 == 0 and rc == 1 and [m.get("mode") for m in metas] == ["response_lost"]
+               and "결과 파일(response_excerpt)에 남겼다" in out and "그 사실도 결과 폴더에 남기지 못했다" not in out
+               and "사본을 남기지 못했다" not in out and rc2 == 2 and "response_lost" in err
+               # [1.11.2 1회차 일반 렌즈 low] --out 에 쓰지 못한 사실도 알린다 — 사본만 남았다.
+               and "--out(%s)에는 쓰지 못했다" % out_path in out else
+               "응답 뒤 내부 오류 [--out 쓰기 실패]: 기록 %d · 리뷰 %d · 새 결과 %r · 게이트 %d (기대 0 · 1 · response_lost · 2 · "
+               "--out 실패 안내): %s / %s" % (rc0, rc, [m.get("mode") for m in metas], rc2, out[-300:], err.strip()[:160]))
         # [3회차 상태 · 적대적 · 테스트 렌즈] 판정을 쓴 뒤 "결과 저장:" 줄에서 끊겨도 그 판정이 그대로 게이트를 연다 — 응답 표시는
         #   그 줄보다 먼저 꺼지고(response_lost 아님), 내부 오류 기록은 다른 이름으로 남는다(판정을 덮지 않는다).
         write("a.py", "a = 11\n")
         git("add", "a.py")
         before = len(result_paths())
-        rc, out = run(["save_line_boom", "--staged"])
+        # [1.11.2 4회차 테스트 렌즈 low] stderr 도 받는다 — `_say_after_recorded` 의 traceback 출력을 보는 시험이 없어, 그 줄을
+        #   지워도 초록이었다("위 traceback 을 그대로 보고할 것" 만 남고 traceback 은 없는 안내).
+        rc, out = run(["save_line_boom", "--staged"], with_err=True)
         newest = [(_read_json(p).get("_meta") or {}).get("mode") for p in result_paths()[before:]]
         rc2, err = _gate_call(gate, repo, "git commit -m x", env)
-        yield (None if rc == 1 and sorted(newest) == ["internal_error", "reviewed"] and rc2 == 0 else
-               "응답 [결과 저장 줄에서 끊김]: exit %d · 새 결과 %r · 게이트 %d (기대 1 · reviewed 와 internal_error · 0): %s"
-               % (rc, newest, rc2, err.strip()[:200]))
+        # [1.11.2 2회차 상태 렌즈 low] 남긴 결과 뒤의 예외는 internal_error 를 더 쌓지 않는다(처음엔 다른 이름으로 하나 더 쌓고,
+        #   `--out` 이면 그 판정을 internal_error 로 덮었다). traceback 안내는 그대로 찍는다.
+        yield (None if rc == 1 and newest == ["reviewed"] and rc2 == 0 and "결과를 이미 남겼다" in out
+               and "traceback 을 그대로" in out and "Traceback (most recent call last)" in out
+               and "BrokenPipeError" in out and "리뷰가 수행되지 않았다" not in out else
+               "응답 [결과 저장 줄에서 끊김]: exit %d · 새 결과 %r · 게이트 %d (기대 1 · reviewed 하나 · 0 · 남긴 결과 안내): %s / %s"
+               % (rc, newest, rc2, out[-300:], err.strip()[:200]))
+        out_sl = os.path.join(sandbox, "o_saveline.json")
+        write("a.py", "a = 21\n")
+        git("add", "a.py")
+        rc, out = run(["save_line_boom", "--staged", "--out", out_sl])
+        kept = _read_json(out_sl) if os.path.isfile(out_sl) else {}
+        kept_mode = ((kept.get("_meta") or {}).get("mode"), (kept.get("_meta") or {}).get("exit_code"))
+        yield (None if rc == 1 and kept_mode == ("reviewed", 0) and "결과를 이미 남겼다" in out else
+               "응답 [--out · 결과 저장 줄에서 끊김]: exit %d · --out %r (기대 1 · reviewed exit 0 — 덮지 않는다): %s"
+               % (rc, kept_mode, out[-300:]))
         write("a.py", "a = 6\n")
         git("add", "a.py")
         rc, out = run(["odd", "--staged"])
@@ -5832,9 +8653,15 @@ _BEHAVIOR_CHECKS = (
     _check_verdict_model_is_recorded_by_code,
     _check_default_result_dir_is_private,
     _check_signal_cleans_up,
+    _check_sigint_marks_first_signal,
     _check_signal_handlers_restored,
+    _check_inherited_signal_ignore_kept,
+    _check_signal_checks_survive_ignored_sigterm,
     _check_sigterm_during_sigint_cleanup,
     _check_restore_skips_foreign_handler,
+    _check_mark_recorded_order,
+    _check_interrupt_records_before_print,
+    _check_exit_code_survives_dead_output,
     _check_argparse_exit_is_not_interrupted,
     _check_out_peek_matches_main_parser,
     _check_find_agy_ignores_cwd_and_repo_on_path,
@@ -5896,6 +8723,19 @@ _BEHAVIOR_CHECKS = (
     _check_check_mode,
     _check_changelog_covers_version,
     _check_mutation_check_is_robust,
+    _check_mutation_check_requires_isolation,
+    _check_mutation_check_stops_on_escape,
+    _check_mutation_audit_hook_blocks_outside,
+    _check_mutation_hook_reaches_suite,
+    _check_review_runner_refuses_missing_tmpdir,
+    _check_ci_mutation_shards,
+    _check_mutation_container_script,
+    _check_mutation_originals_apply,
+    _check_absolute_path_guard,
+    _check_mutation_container_passes_args,
+    _check_in_gate_dir,
+    _check_judged_result_modes,
+    _check_prepared_left_order,
 )
 
 
